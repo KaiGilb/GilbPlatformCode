@@ -49,9 +49,30 @@ function cardProblem(buffer, drawn) {
   return undefined
 }
 
-/** @param {string} dist @param {{ parts?: any, sheets?: any[], siteUrl: string, published?: string[], drafts?: { file: string, route: string, needles: string[] }[] }} options */
-export function checkDist(dist, { parts = { enhance: {}, island: {} }, sheets = [], siteUrl, published, drafts = [] }) {
+/** Whether a link says where it goes: text, a picture with alt text, or a label of its own. */
+function hasName(element) {
+  if (['aria-label', 'aria-labelledby', 'title'].some((a) => element.getAttribute(a)?.trim())) return true
+  if (element.tagName === 'IMG') return Boolean(element.getAttribute('alt')?.trim())
+  return element.childNodes.some((node) => {
+    if (node.nodeType === 3) return node.text.trim() !== ''
+    if (node.nodeType !== 1 || ['SCRIPT', 'STYLE', 'TEMPLATE'].includes(node.tagName)) return false
+    return node.getAttribute('hidden') === undefined && node.getAttribute('aria-hidden') !== 'true' && hasName(node)
+  })
+}
+
+function isInLink(element) {
+  for (let up = element.parentNode; up; up = up.parentNode) if (up.tagName === 'A') return true
+  return false
+}
+
+/**
+ * shareCards: false when site.config.ts turns share pictures off.
+ * @param {string} dist @param {{ parts?: any, sheets?: any[], siteUrl: string, published?: string[], drafts?: { file: string, route: string, needles: string[] }[], shareCards?: boolean }} options
+ */
+export function checkDist(dist, { parts = { enhance: {}, island: {} }, sheets = [], siteUrl, published, drafts = [], shareCards = true }) {
   const problems = []
+  // Pages kept out of search on purpose, or by mistake: the build names them.
+  const hidden = []
   const sizes = []
   const files = htmlFiles(dist)
   const docs = new Map(files.map((file) => [file, parse(readFileSync(join(dist, file), 'utf8'), PARSE)]))
@@ -85,7 +106,7 @@ export function checkDist(dist, { parts = { enhance: {}, island: {} }, sheets = 
     if (!title) fail('G1', 'it has no title.')
     if (!description) fail('G1', 'it has no description.')
     if (!content('link[rel=canonical]', 'href')) fail('G1', 'it has no canonical link.')
-    for (const property of ['og:title', 'og:description', 'og:image', 'og:url']) {
+    for (const property of ['og:title', 'og:description', ...(shareCards ? ['og:image'] : []), 'og:url']) {
       if (!content(`meta[property="${property}"]`)) fail('G1', `it has no ${property} tag.`)
     }
     if (!doc.querySelector('html')?.getAttribute('lang')) fail('G1', 'the html element has no lang.')
@@ -220,11 +241,21 @@ export function checkDist(dist, { parts = { enhance: {}, island: {} }, sheets = 
         }
       }
     }
+    for (const link of doc.querySelectorAll('a')) {
+      const href = link.getAttribute('href')
+      const which = href === undefined ? 'without an address' : `to ${href.slice(0, 80)}`
+      if (isInLink(link)) fail('G4', `the link ${which} stands inside another link. A browser splits them: keep one.`)
+      if (href !== undefined && !hasName(link)) fail('G4', `the link ${which} has no text and no name. Write words in it, give its picture an alt text, or add aria-label.`)
+    }
     const share = content('meta[property="og:image"]')
     if (share.startsWith(`${siteUrl}/`) && !fileFor(share.slice(siteUrl.length))) fail('G4', `the share picture ${share} does not exist.`)
 
     // G5: found by search engines.
     const noindex = /noindex/i.test(content('meta[name=robots]'))
+    // The front page of each language: /, /nb/ ...
+    if (noindex && (file === 'index.html' || file === `${lang}/index.html`)) {
+      fail('G5', 'the front page has noindex, so the site cannot be found by search. Take `noindex: true` out of its file in content/. A preview needs no noindex: the preview lock (PREVIEW_LOCK_BUILD=1, docs/PUBLISH.md part H) already locks it and hides it from search.')
+    } else if (noindex && !SHORT_PAGES.test(file)) hidden.push(page)
     if (file !== '404.html' && !noindex) {
       indexable.push(new URL(page, siteUrl).href)
       for (const [seen, value, what] of [[titles, title, 'title'], [descriptions, description, 'description']]) {
@@ -265,7 +296,7 @@ export function checkDist(dist, { parts = { enhance: {}, island: {} }, sheets = 
 
   problems.push(...checkLanguages(dist, files, siteUrl), ...checkFeeds(dist, files, siteUrl, published), ...checkDrafts(dist, drafts))
 
-  return { problems: [...new Set(problems)], sizes }
+  return { problems: [...new Set(problems)], sizes, hidden }
 }
 
 function kb(bytes) {
@@ -283,20 +314,22 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const partsFile = join(root, 'build/parts.json')
   const parts = existsSync(partsFile) ? JSON.parse(readFileSync(partsFile, 'utf8')) : undefined
   const { siteUrl } = readSettings(root)
-  const { locales } = await readConfig(root)
+  const { locales, shareCard } = await readConfig(root)
   const all = loadSite(root, { locales, drafts: true }).pages.filter((p) => p.file)
   const isDraft = (p) => p.kind === 'post' && Boolean(p.meta.draft)
   const publishedText = all.filter((p) => !isDraft(p)).map((p) => `${JSON.stringify(p.meta)}\n${p.body}`).join('\n')
-  const { problems, sizes } = checkDist(join(root, 'dist'), {
+  const { problems, sizes, hidden } = checkDist(join(root, 'dist'), {
     parts,
     sheets: blockSheets(root),
     siteUrl,
+    shareCards: !shareCard.off,
     published: all.filter((p) => p.kind === 'post' && !isDraft(p)).map((p) => p.route),
     drafts: all.filter(isDraft).map((p) => ({ file: p.file, route: p.route, needles: draftNeedles(p, publishedText) })),
   })
   const own = madeYours(root, { siteUrl })
   problems.push(...own.problems)
   console.log(table(sizes))
+  if (hidden.length) console.log(`\nHidden from search (noindex): ${hidden.join(', ')}`)
   if (own.warnings.length) {
     console.warn(`\nStill the starter's own (an error once SITE_URL is your address):\n${own.warnings.join('\n')}`)
   }
