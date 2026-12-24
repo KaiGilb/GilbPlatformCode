@@ -26,13 +26,15 @@
   font-weight: var(--site-block-heading-weight, 700); text-wrap: balance; hyphens: auto;
 }
 :where(.gw-split-heading, .gw-split-title, .gw-split-name) { font-family: var(--site-block-heading-font, inherit); }
+/* As h1 and h2: the capitals and style of the site's display face. */
+:where(.gw-split-title, .gw-split-name) { text-transform: var(--gw-display-case, none); font-style: var(--gw-display-style, normal); }
 .gw-split-intro { margin: 1.25rem 0 0; font-size: 1.125rem; line-height: 1.6; color: var(--gw-split-muted); }
 .gw-split-index { display: none; }
 .gw-split-action { margin-top: 2rem; }
 .gw-split-items { list-style: none; margin: 0; padding: 0; display: grid; gap: 4rem; }
 .gw-split-item { display: flex; flex-direction: column-reverse; gap: 1.5rem; min-width: 0; scroll-margin-top: 8vh; }
 .gw-split-title {
-  margin: 0; font-size: clamp(1.5rem, 1.1rem + 1.4vw, 2.125rem); line-height: 1.15; letter-spacing: -0.025em;
+  margin: 0; font-size: clamp(1.5rem, 1.1rem + 1.4vw, 2.125rem); line-height: 1.15; letter-spacing: var(--gw-display-tracking, -0.025em);
   font-weight: var(--site-block-heading-weight, 650); text-wrap: balance; hyphens: auto;
 }
 .gw-split-body { margin: 0.75rem 0 0; max-width: 34rem; font-size: 1.0625rem; line-height: 1.6; color: var(--gw-split-muted); }
@@ -86,7 +88,7 @@
   .gw-split[data-live] .gw-split-text { display: none; }
   .gw-split[data-live] .gw-split-stage { min-height: min(42rem, 80vh); }
   .gw-split-point { position: relative; border-top: 1px solid color-mix(in srgb, var(--gw-split-fg) 16%, transparent); }
-  .gw-split-name { margin: 0; font-size: 1.3125rem; line-height: 1.3; letter-spacing: -0.015em; font-weight: var(--site-block-heading-weight, 650); }
+  .gw-split-name { margin: 0; font-size: 1.3125rem; line-height: 1.3; letter-spacing: var(--gw-display-tracking, -0.015em); font-weight: var(--site-block-heading-weight, 650); }
   .gw-split-link { display: block; min-height: 2.75rem; padding: 0.875rem 0; text-decoration: none; color: var(--gw-split-muted); }
   .gw-split-link:hover, .gw-split-point[data-on] .gw-split-link { color: var(--gw-split-fg); }
   .gw-split-link:focus-visible { outline: 2px solid var(--site-block-focus, var(--gw-split-mark)); outline-offset: 2px; }

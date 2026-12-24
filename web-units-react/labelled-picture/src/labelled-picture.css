@@ -10,6 +10,8 @@
   font-weight: var(--site-block-heading-weight, 700); text-wrap: balance; hyphens: auto;
 }
 :where(.gw-points-heading, .gw-points-name) { font-family: var(--site-block-heading-font, inherit); }
+/* As h1 and h2: the capitals and style of the site's display face. */
+:where(.gw-points-name) { text-transform: var(--gw-display-case, none); font-style: var(--gw-display-style, normal); }
 .gw-points-intro { margin: 1.125rem 0 0; max-width: 36rem; font-size: clamp(1.0625rem, 1rem + 0.4vw, 1.25rem); line-height: 1.55; color: var(--site-block-muted, #4b5563); }
 .gw-points-center .gw-points-head { text-align: center; }
 .gw-points-center .gw-points-layout > .gw-points-head { justify-self: stretch; }
@@ -60,7 +62,7 @@
 .gw-points-item[hidden] { display: none; }
 .gw-points-item:target .gw-points-number { background: var(--site-block-accent, #2563eb); color: var(--site-block-on-accent, #ffffff); border-color: var(--site-block-accent, #2563eb); }
 .gw-points-number { display: grid; place-items: center; width: 2rem; height: 2rem; border-radius: 999px; border: 2px solid; font-size: 0.875rem; font-weight: 700; }
-.gw-points-name { margin: 0; align-self: center; font-size: 1.25rem; line-height: 1.2; letter-spacing: -0.015em; font-weight: var(--site-block-heading-weight, 700); overflow-wrap: anywhere; hyphens: auto; }
+.gw-points-name { margin: 0; align-self: center; font-size: 1.25rem; line-height: 1.2; letter-spacing: var(--gw-display-tracking, -0.015em); font-weight: var(--site-block-heading-weight, 700); overflow-wrap: anywhere; hyphens: auto; }
 .gw-points-text { grid-column: 2; margin: 0.5rem 0 0; font-size: 1.0625rem; line-height: 1.55; color: var(--site-block-muted, #4b5563); text-wrap: pretty; }
 
 /* With the script: one text, large, on its own ground; all texts share one cell so the panel keeps its height. */
@@ -72,7 +74,7 @@
 .gw-points[data-enhanced] .gw-points-item { grid-area: 1 / 1; display: block; padding: 0; border: 0; }
 .gw-points[data-enhanced] .gw-points-item[hidden] { display: block; visibility: hidden; }
 .gw-points[data-enhanced] .gw-points-number { width: 2.25rem; height: 2.25rem; margin-bottom: 1rem; border: 0; background: var(--site-block-accent, #2563eb); color: var(--site-block-on-accent, #ffffff); }
-.gw-points[data-enhanced] .gw-points-name { font-size: clamp(1.625rem, 1.2rem + 1.6vw, 2.5rem); line-height: 1.08; letter-spacing: -0.025em; }
+.gw-points[data-enhanced] .gw-points-name { font-size: clamp(1.625rem, 1.2rem + 1.6vw, 2.5rem); line-height: 1.08; letter-spacing: var(--gw-display-tracking, -0.025em); }
 .gw-points[data-enhanced] .gw-points-text { margin-top: 0.875rem; font-size: clamp(1.0625rem, 1rem + 0.3vw, 1.25rem); color: color-mix(in srgb, var(--site-block-fg, #1a1a1a) 80%, transparent); }
 .gw-points-steps { display: flex; align-items: center; gap: 0.75rem; margin-top: 1.5rem; }
 .gw-points-steps[hidden] { display: none; }

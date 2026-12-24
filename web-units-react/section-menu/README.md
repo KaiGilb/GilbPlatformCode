@@ -83,9 +83,10 @@ const menu = {
 | Prop | Meaning |
 |---|---|
 | `menu` | `{ sections, places?, cta? }`. A section: `id`, `label`, `description?`, `to` (a route) or `href` (an address), `links?` (its pages), `also?` (place ids). A page or a place may be `coming`; a section may not, and one that says so anyway is left out |
-| `currentPath` | the current page's path; it decides "You are here", and a change closes the menu |
+| `currentPath` | the current page's path; it decides "You are here", and a change closes the menu. A `to` with a `#` (a place on a page) is never the current page |
 | `linkComponent?` | the host's route link, given `to`; default a plain `<a href>` |
 | `labels?` | any of the words the menu draws |
+| `triggerText?` | what the button shows: `section` (default), the section you are in, or `menu`, the word `labels.menu`; its accessible name then begins with that word |
 | `headingLevel?` | the level of the panel's headings, default 2 (the page lists use one lower) |
 | `onNavigate?`, `onOpenChange?` | a link was chosen; the menu opened or closed. Only where React runs |
 | `ref?` | gives `show()` and `close()` |

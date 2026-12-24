@@ -28,6 +28,8 @@
   font-style: var(--gw-display-style, normal); font-variant-numeric: lining-nums;
 }
 :where(.gw-bands-head, .gw-bands-sub, .gw-bands-time) { font-family: var(--site-block-heading-font, inherit); }
+/* As h1 and h2: the capitals and style of the site's display face. */
+:where(.gw-bands-sub) { text-transform: var(--gw-display-case, none); font-style: var(--gw-display-style, normal); }
 .gw-bands-second { margin-inline-start: auto; }
 
 /* ----- the grid with thin lines ----- */
@@ -57,7 +59,7 @@
 .gw-bands-sub {
   margin: 0 0 clamp(2rem, 6cqw, 6rem); font-size: clamp(1.5rem, 0.75rem + 2.2cqw, 3.25rem); line-height: 1.05; text-wrap: balance;
   font-weight: var(--gw-display-weight, var(--site-block-heading-weight, 400));
-  letter-spacing: var(--gw-display-tracking, -0.02em); font-style: var(--gw-display-style, normal);
+  letter-spacing: var(--gw-display-tracking, -0.02em);
 }
 .gw-bands-column p { margin: 0; max-width: 34rem; font-size: clamp(1.0625rem, 0.875rem + 0.45cqw, 1.3125rem); line-height: 1.45; text-wrap: pretty; }
 

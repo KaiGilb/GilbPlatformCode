@@ -22,6 +22,8 @@
   text-transform: var(--gw-display-case, none);
 }
 :where(.gw-window-title, .gw-window-caption) { font-family: var(--site-block-heading-font, inherit); }
+/* As h1 and h2: the capitals and style of the site's display face. */
+:where(.gw-window-caption) { text-transform: var(--gw-display-case, none); font-style: var(--gw-display-style, normal); }
 .gw-window-set { display: block; }
 .gw-window-title .gw-window-set {
   font-size: min(var(--gw-window-title-size, 9.5vw), calc(89vw / (var(--gw-letters) * var(--gw-display-em, 0.52))));
@@ -38,7 +40,6 @@
 .gw-window-caption {
   margin: 0; font-size: 1rem; font-weight: var(--gw-display-weight, var(--site-block-heading-weight, 400));
   line-height: var(--gw-display-leading, 0.96); letter-spacing: var(--gw-display-tracking, -0.02em);
-  text-transform: var(--gw-display-case, none);
 }
 .gw-window-caption .gw-window-set { font-size: min(6vw, calc(28vw / (var(--gw-letters) * var(--gw-display-em, 0.52)))); }
 .gw-window-aside { max-width: 30ch; }

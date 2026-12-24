@@ -111,6 +111,12 @@ export function NameEnding({
   const list = facts.slice(0, 3);
   const contact = list.length || title || action ? (
     <div className="gw-ending-contact" style={{ "--gw-cols": Math.max(1, list.length) } as CSSProperties}>
+      {title || action ? (
+        <div className="gw-ending-act">
+          {title ? <Title className="gw-ending-title">{title}</Title> : null}
+          {action}
+        </div>
+      ) : null}
       {list.length ? (
         <div className="gw-ending-facts">
           {list.map((fact, i) => (
@@ -125,12 +131,6 @@ export function NameEnding({
               </ul>
             </div>
           ))}
-        </div>
-      ) : null}
-      {title || action ? (
-        <div className="gw-ending-act">
-          {title ? <Title className="gw-ending-title">{title}</Title> : null}
-          {action}
         </div>
       ) : null}
     </div>

@@ -24,6 +24,8 @@
   text-transform: var(--gw-display-case, none);
 }
 :where(.gw-shelf-title, .gw-shelf-name, .gw-shelf-plain .gw-shelf-meta) { font-family: var(--site-block-heading-font, inherit); }
+/* As h1 and h2: the capitals and style of the site's display face. */
+:where(.gw-shelf-name) { text-transform: var(--gw-display-case, none); font-style: var(--gw-display-style, normal); }
 .gw-shelf-set {
   display: block;
   font-size: min(var(--gw-shelf-title-size, 9vw), calc(78vw / (var(--gw-letters) * var(--gw-display-em, 0.52))));

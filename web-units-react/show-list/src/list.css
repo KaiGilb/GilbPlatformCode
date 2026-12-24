@@ -20,6 +20,7 @@
   font-family: var(--site-block-heading-font, inherit);
   font-weight: var(--gw-display-weight, var(--site-block-heading-weight, 400));
   letter-spacing: var(--gw-display-tracking, -0.03em); text-transform: var(--gw-display-case, none);
+  font-style: var(--gw-display-style, normal);
 }
 .gw-list-heading {
   margin: 0 0 clamp(32px, 7vh, 96px);

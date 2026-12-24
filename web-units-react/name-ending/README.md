@@ -36,6 +36,10 @@ import { NameEnding } from "@kaigilb/gilbwebsitecode-react-name-ending";
 | `ground?`, `ink?` | `page`, `ink`, `accent` (default for `name`) or any colour; the text colour |
 | `headingLevel?` | of `title`, 2 by default |
 
+## Layout
+
+From 60rem of width the action stands first, on 40 % of the row, with the facts beside it. Below that the action has its own row above the facts.
+
 ## Type and fit
 
 The name is SVG text. Its size comes from a count of its letters and `--gw-display-em` (average letter width of your headline face in em: about 0.50 for a plain grotesque, 0.43 for a light italic serif, 0.97 for a wide heavy face in capitals). The browser then draws it to exactly the width, so a wrong value squeezes or widens the letters a little; it never overflows. A name of three or four letters is held to a height and widened by up to a quarter.

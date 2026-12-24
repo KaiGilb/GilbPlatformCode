@@ -63,11 +63,11 @@ describe("NameEnding", () => {
     expect(one("svg text")!.getAttribute("textLength")).toBeNull();
     expect(v("--gw-total")).toBe("4");
   });
-  test("up to three columns of facts, with addresses as links; contact comes before the action", () => {
+  test("up to three columns of facts, with addresses as links; the action comes before the facts", () => {
     render(<NameEnding name="x" facts={facts} title="Come" ctaLabel="Order" />);
     expect(all(".gw-ending-fact")).toHaveLength(3);
     expect(one<HTMLAnchorElement>(".gw-ending-fact a")!.getAttribute("href")).toBe("tel:+47000");
-    expect(one(".gw-ending-facts")!.nextElementSibling!.className).toBe("gw-ending-act");
+    expect(one(".gw-ending-act")!.nextElementSibling!.className).toBe("gw-ending-facts");
     expect(one("h2")!.textContent).toBe("Come");
     expect(one("h1")).toBeNull();
   });
