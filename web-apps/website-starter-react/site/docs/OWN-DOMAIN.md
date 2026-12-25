@@ -2,6 +2,13 @@
 
 A **domain** is your address, such as `example.com`. First publish the site ([PUBLISH.md](PUBLISH.md)).
 
+Open your site first ([PUBLISH.md](PUBLISH.md), When the site goes public). If you connect the domain
+while the site is locked, everyone who opens your domain sees a password box, also when another
+website stood there before.
+
+Does your domain already show a website? Then your new site takes its place when you connect the
+domain. Keep a copy of the old site, and do this only when you are ready for the change.
+
 Two ideas make this safe:
 - The **registrar** is where you pay for the domain.
 - **DNS** is the list of records that says where the website and the email go. It may be at another

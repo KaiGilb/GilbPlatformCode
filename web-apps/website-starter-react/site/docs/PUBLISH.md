@@ -1,8 +1,10 @@
 # Publish your site on Cloudflare Pages
 
-This takes your site from your computer to an address anyone can open. You do not need your own
+This takes your site from your computer to its own address on the internet. You do not need your own
 domain for this: Cloudflare gives you a free address like `your-name.pages.dev`. To use your own
 domain afterwards, read [OWN-DOMAIN.md](OWN-DOMAIN.md).
+
+Your site stays locked with a password until you open it yourself (see part H).
 
 Words used here: a **repository** is your folder of files stored on GitHub. To **deploy** is to build
 the site and put it online. A **secret** is a setting that is hidden after you save it.
@@ -39,11 +41,16 @@ nearest one.
    | Project name | the `name` in `wrangler.toml` |
    | Production branch | `main` |
    | Framework preset | None |
-   | Build command | `npm run build` |
+   | Build command | `PREVIEW_LOCK_BUILD=1 npm run build` |
    | Build output directory | `dist` |
    | Root directory | leave empty, or `app` if your site is in a folder called `app` |
+
+   This keeps the site locked until you open it in part H. Want it open to everyone from the first
+   minute? Then write only `npm run build`, and skip part H.
 8. Choose **Save and Deploy** and wait. When it is done you get your address,
    `https://your-name.pages.dev`. Open it.
+   A locked site shows: **This preview is locked. Its password is not set yet.** That is right. Do
+   part H, steps 1 to 5, now, and then go on with part D.
 
 Cloudflare builds with Node 22, which this site needs. If the build log shows an older Node, add a
 file named `.node-version` in your site's folder containing only `22`, and upload it. (If you see a
@@ -83,8 +90,11 @@ The form has a check that stops programs from sending you junk. It is free.
 3. Widget mode: **Managed**. Choose **Create**.
 4. Copy the **Sitekey** (public) and the **Secret Key** (private).
 5. Put the Sitekey in the build command of your Pages project (look under **Settings** for the build
-   settings):
-   `TURNSTILE_SITE_KEY=your-sitekey npm run build`
+   settings). Which of these two do you need?
+   - Your site is **locked**: `PREVIEW_LOCK_BUILD=1 TURNSTILE_SITE_KEY=your-sitekey npm run build`
+   - Your site is **open** to everyone: `TURNSTILE_SITE_KEY=your-sitekey npm run build`
+
+   The wrong one opens a locked site, or locks an open one, at the next deploy.
    After deploying, open the contact page. If you see no bot check there, the key did not reach the
    build: check the spelling of the build command.
 6. Save the Secret Key as a secret, in the next part.
@@ -118,6 +128,8 @@ Without `TURNSTILE_SECRET_KEY` the server sends nothing. Only if you want to ski
 ## H. Keep the site private until it is ready
 
 A locked site asks for a password in the browser's own box, and search engines are told to stay away.
+With the build command from part C, your site is locked from its first deploy. This part gives it the
+password. If you did steps 1 to 5 after part C, they are done.
 
 The lock **does not limit wrong guesses**. A short password can be found by trying many, so use a long
 random one.
@@ -126,12 +138,13 @@ random one.
    ```
    node -e "console.log(require('node:crypto').randomBytes(18).toString('base64url'))"
    ```
-2. In **Variables and Secrets** add it as a secret named `PREVIEW_PASSWORD`. Add it for **Production**
-   and for **Preview**, if you see that choice. It must be at least 12 characters.
-3. In your Pages project set the build command to
+2. In your Pages project open **Settings**, then **Variables and Secrets**. Add it as a secret
+   (choose **Encrypt**) named `PREVIEW_PASSWORD`. Add it for **Production** and for **Preview**, if
+   you see that choice. It must be at least 12 characters.
+3. Only if it is not there already: in your Pages project set the build command to
    `PREVIEW_LOCK_BUILD=1 npm run build`
-   (keep `TURNSTILE_SITE_KEY=...` in front if you have it).
-4. Deploy again, so that both changes are used (see part G, step 3).
+   (keep `TURNSTILE_SITE_KEY=...` if you have it).
+4. Deploy again, so that your changes are used (see part G, step 3).
 5. Check it from your site's folder, after `npm run build` there. Type the password when asked, it is
    not shown:
    ```
@@ -147,8 +160,12 @@ it and deploy again.
 
 ### When the site goes public
 
-1. Take `PREVIEW_LOCK_BUILD=1` out of the build command.
-2. Deploy again.
-3. Open the address in a private window. It must show your site without asking for a password.
-4. Delete the `PREVIEW_PASSWORD` secret. (Deleting only the secret does not open the site: it then
-   shows the "password is not set" page until you have done steps 1 and 2.)
+1. Take `PREVIEW_LOCK_BUILD=1` out of the build command. Keep the rest.
+2. Delete the `PREVIEW_PASSWORD` secret, for Production and for Preview.
+3. Deploy again (part G, step 3). Until this deploy is ready, your site
+   stays locked. If it is still locked when the deploy is done, upload any small change to GitHub:
+   that deploys with the new settings.
+4. Open the address in a private window. It must show your site without asking for a password.
+5. Send a test message with the contact form. If it fails, look whether the `PREVIEW_PASSWORD`
+   secret is really gone, and deploy once more: an open site refuses the form while that secret is
+   there.

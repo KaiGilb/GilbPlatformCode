@@ -254,8 +254,9 @@ letter spacing under -0.04em, or a text stroke without `paint-order: stroke fill
 ## Publishing
 
 Follow [docs/PUBLISH.md](docs/PUBLISH.md) and [docs/OWN-DOMAIN.md](docs/OWN-DOMAIN.md). Set `SITE_URL` (or `identity.siteUrl`) to your
-address. A private preview needs `PREVIEW_LOCK_BUILD=1` in the build command and the secret `PREVIEW_PASSWORD` (12 characters or more);
-without the password the preview stays closed. Afterwards run `node scripts/check-preview-lock.mjs <address>`.
+address. The site goes online locked: `PREVIEW_LOCK_BUILD=1` in the build command and the secret `PREVIEW_PASSWORD` (12 characters or
+more); check with `node scripts/check-preview-lock.mjs <address>`. Open it only when the owner says so: take out the first, delete the
+second, deploy again, test the form once more. Connect a domain after that; tell the owner first if a website or email uses it.
 
 The contact form's server part is `functions/api/contact.ts`. Set in the host's settings: `RESEND_API_KEY`,
 `CONTACT_TO_EMAIL`, `CONTACT_FROM_EMAIL`, `TURNSTILE_SECRET_KEY`, and at build time `TURNSTILE_SITE_KEY`. The bot check
