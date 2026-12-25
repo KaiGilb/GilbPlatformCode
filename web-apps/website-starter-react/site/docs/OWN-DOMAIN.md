@@ -2,6 +2,10 @@
 
 A **domain** is your address, such as `example.com`. First publish the site ([PUBLISH.md](PUBLISH.md)).
 
+Open your site first ([PUBLISH.md](PUBLISH.md), When the site goes public). If you connect the domain
+while the site is locked, everyone who opens your domain sees a password box, also when another
+website stood there before.
+
 Two ideas make this safe:
 - The **registrar** is where you pay for the domain.
 - **DNS** is the list of records that says where the website and the email go. It may be at another
