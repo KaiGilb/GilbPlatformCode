@@ -90,10 +90,11 @@ The form has a check that stops programs from sending you junk. It is free.
 3. Widget mode: **Managed**. Choose **Create**.
 4. Copy the **Sitekey** (public) and the **Secret Key** (private).
 5. Put the Sitekey in the build command of your Pages project (look under **Settings** for the build
-   settings):
-   `PREVIEW_LOCK_BUILD=1 TURNSTILE_SITE_KEY=your-sitekey npm run build`
-   Is your site already open to everyone? Then leave out `PREVIEW_LOCK_BUILD=1`. While the site is
-   locked, keep it: without it the next deploy opens the site.
+   settings). Which of these two do you need?
+   - Your site is **locked**: `PREVIEW_LOCK_BUILD=1 TURNSTILE_SITE_KEY=your-sitekey npm run build`
+   - Your site is **open** to everyone: `TURNSTILE_SITE_KEY=your-sitekey npm run build`
+
+   The wrong one opens a locked site, or locks an open one, at the next deploy.
    After deploying, open the contact page. If you see no bot check there, the key did not reach the
    build: check the spelling of the build command.
 6. Save the Secret Key as a secret, in the next part.
