@@ -2,7 +2,8 @@
 // speed, accessibility, best practice or SEO. Without addresses it measures every page in the sitemap,
 // and only those; give addresses for others (npm run lighthouse -- /contact/sent/ /404.html). A page
 // that asks not to be found (noindex) is not held to the SEO score.
-// Needs Google Chrome on this computer and a built site (npm run build).
+// Needs a built site (npm run build), and Google Chrome or the browser of tools/kz-see (npm ci there once):
+// that one is used where Chrome does not start, as inside a chat's sandbox.
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
@@ -40,25 +41,97 @@ export function summary(lhr) {
   }
 }
 
+const CHROME = 'Google Chrome'
+const NO_BROWSER = 'Lighthouse not run: no browser starts here. Run "npm ci" in tools/kz-see once and try again (tools/kz-see/README.md).'
+const RUN_MS = 45_000
+
+/** A running browser for Lighthouse: Google Chrome, else the one of tools/kz-see in one process (a chat's sandbox stops Chrome's helper processes). */
+export async function startBrowser({ chromePath, toolPath, launch }) {
+  const ways = [
+    { name: CHROME, chromePath, chromeFlags: ['--headless=new'] },
+    { name: 'the browser of tools/kz-see, one process (Google Chrome does not start here)', chromePath: toolPath, chromeFlags: ['--headless', '--single-process'] },
+  ]
+  for (const { name, ...way } of ways) {
+    if (!way.chromePath) continue
+    try {
+      return { chrome: await launch({ ...way, maxConnectionRetries: 20 }), name }
+    } catch {
+      // the next way
+    }
+  }
+  return null
+}
+
+/** The browser tools/kz-see draws with. That tool has its own npm ci, without which there is none. */
+async function toolBrowser() {
+  try {
+    const { resolveChromeCandidates } = await import('../tools/kz-see/lib/browser.mjs')
+    return resolveChromeCandidates().find((c) => c.channel === 'chromium-headless-shell')?.path
+  } catch {
+    return undefined
+  }
+}
+
+/** The work's result, or undefined when it gave none in time. */
+async function inTime(ms, work) {
+  let timer
+  try {
+    return await Promise.race([work, new Promise((resolve) => { timer = setTimeout(resolve, ms) })])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function main() {
   const chromePath = [process.env.CHROME_PATH, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium'].find((p) => p && existsSync(p))
-  if (!chromePath) {
-    console.log('Lighthouse not run: Google Chrome is not on this computer.')
-    return
-  }
   const { runs, pages: asked } = readArgs(process.argv.slice(2))
   const { default: lighthouse } = await import('lighthouse')
-  const { launch } = await import('chrome-launcher')
+  const { launch, killAll } = await import('chrome-launcher')
 
-  const server = spawn(process.execPath, ['scripts/preview.mjs'], { env: { ...process.env, PORT: '5196' }, stdio: ['ignore', 'pipe', 'inherit'] })
-  const origin = await new Promise((resolve, reject) => {
-    server.stdout.once('data', (data) => resolve(/http:\/\/localhost:\d+/.exec(String(data))[0]))
-    server.once('exit', () => reject(new Error('The preview server did not start.')))
-  })
-  let chrome
+  let ways = { chromePath, toolPath: await toolBrowser() }
+  let browser = null
+  const open = async () => {
+    browser = await startBrowser({
+      ...ways,
+      // A Chrome that never got ready stays running unless it is stopped here.
+      launch: (options) => launch(options).catch((error) => { killAll(); throw error }),
+    })
+    return browser
+  }
+  const close = async () => {
+    const running = browser
+    browser = null
+    await running?.chrome.kill()
+  }
+  if (!(await open())) {
+    console.log(NO_BROWSER)
+    process.exitCode = 1
+    return
+  }
+  console.log(`Browser: ${browser.name}`)
+  // The way that worked is used from here on, so a Chrome that does not start is tried once.
+  ways = browser.name === CHROME ? { chromePath: ways.chromePath } : { toolPath: ways.toolPath }
+
+  let server
   let failed = false
   try {
-    chrome = await launch({ chromePath, chromeFlags: ['--headless=new'] })
+    server = spawn(process.execPath, ['scripts/preview.mjs'], { env: { ...process.env, PORT: '5196' }, stdio: ['ignore', 'pipe', 'inherit'] })
+    const origin = await new Promise((resolve, reject) => {
+      server.stdout.once('data', (data) => resolve(/http:\/\/localhost:\d+/.exec(String(data))[0]))
+      server.once('exit', () => reject(new Error('The preview server did not start.')))
+    })
+    const restart = async (page) => {
+      await close()
+      if (!(await open())) throw new Error(`${page}: ${NO_BROWSER}`)
+    }
+    const measure = async (page) => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt) await restart(page)
+        const done = await inTime(RUN_MS, lighthouse(`${origin}${page}`, { port: browser.chrome.port, output: 'json', logLevel: 'error', onlyCategories: CATEGORIES }))
+        if (done) return done.lhr
+      }
+      throw new Error(`${page}: Lighthouse gave no answer in ${RUN_MS / 1000} s`)
+    }
     const pages = asked.length ? asked : [...readFileSync('dist/sitemap.xml', 'utf8').matchAll(/<loc>([^<]*)<\/loc>/g)].map((m) => new URL(m[1]).pathname)
     const width = Math.max(4, ...pages.map((p) => p.length))
     const row = (cells) => cells.map((c, i) => (i === 0 ? String(c).padEnd(width) : String(c).padStart(8))).join(' ')
@@ -66,11 +139,13 @@ async function main() {
     for (const page of pages) {
       const results = []
       const hidden = isHidden(await (await fetch(`${origin}${page}`)).text())
+      if (!browser) await restart(page)
       for (let i = 0; i < runs; i++) {
-        const { lhr } = await lighthouse(`${origin}${page}`, { port: chrome.port, output: 'json', logLevel: 'error', onlyCategories: CATEGORIES })
+        const lhr = await measure(page)
         if (lhr.runtimeError) throw new Error(`${page}: ${lhr.runtimeError.message}`)
         results.push(lhr)
       }
+      await close() // a fresh browser for each page
       const s = summary(middleRun(results))
       // SEO is the last of the four.
       const shown = hidden ? [...s.scores.slice(0, 3), '-'] : s.scores
@@ -79,8 +154,8 @@ async function main() {
     }
     console.log(`\nMiddle of ${runs} runs by largest paint.${failed ? ' A score is under 95.' : ''}`)
   } finally {
-    await chrome?.kill()
-    server.kill()
+    await close()
+    server?.kill()
   }
   process.exitCode = failed ? 1 : 0
 }

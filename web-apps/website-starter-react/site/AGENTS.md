@@ -14,8 +14,8 @@ one. Node 22.13 or newer.
 | `npm ci`, `npm run dev` | install; work on the site: port 5195 or the next free one |
 | `npm run build`, `npm test`, `npm run typecheck` | build into `dist/` and check it; the checks of the starter |
 | `npm run preview` | serve `dist/` (port 5195 or `PORT`, else the next free one) |
-| `npm run lighthouse` | every sitemap page as a phone (`-- --runs 1`, `-- /404.html` for others). Needs Chrome |
-| `node tools/kz-see/kz-see.mjs ./dist --route /` | screenshots and checks (`tools/kz-see/README.md`, `npm ci` there once) |
+| `npm run lighthouse` | every sitemap page as a phone (`-- --runs 1`, `-- /404.html` for others). Uses Google Chrome, or the browser of kz-see where Chrome does not start |
+| `node tools/kz-see/kz-see.mjs ./dist --route /` | pictures, errors, accessibility, with `--lighthouse` the scores. Works inside a chat's sandbox too, so do not write a browser script of your own. Ends by itself within 2 minutes and names what is missing (`tools/kz-see/README.md`, `npm ci` there once) |
 
 A new file in `content/` is drawn in the browser until you restart `npm run dev`. Dev has no `/api/contact`.
 

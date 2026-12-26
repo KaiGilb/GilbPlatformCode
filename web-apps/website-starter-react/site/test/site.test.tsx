@@ -12,7 +12,7 @@ import { checkPalette } from '../scripts/contrast-check.mjs'
 import { finishPage } from '../scripts/finish.mjs'
 import { fontFaces, fontsToPreload } from '../scripts/lib/fonts.mjs'
 import { madeYours, hashFile } from '../scripts/gates/made-yours.mjs'
-import { isHidden, middleRun, readArgs, summary } from '../scripts/lighthouse.mjs'
+import { isHidden, middleRun, readArgs, startBrowser, summary } from '../scripts/lighthouse.mjs'
 import { listPages } from '../scripts/lib/pages.mjs'
 import { freePort } from '../scripts/lib/port.mjs'
 import { buildPictures, widthsFor } from '../scripts/pictures/build.mjs'
@@ -238,6 +238,33 @@ describe('lighthouse table', () => {
   it('takes the middle run by largest paint and adds up the weight', () => {
     const middle = middleRun([run(3000), run(1000), run(2000)])
     expect(summary(middle)).toEqual({ scores: [96, 96, 96, 96], lcp: 2, cls: 0.01, total: 4, pictures: 2, scripts: 1 })
+  })
+})
+
+describe('the browser for lighthouse', () => {
+  const chromePath = '/chrome'
+  const toolPath = '/tool'
+  /** A launch that starts only the browsers named, and notes what it was asked for. */
+  const starting = (...paths: string[]) => vi.fn(async (options: { chromePath: string, chromeFlags: string[] }) => {
+    if (!paths.includes(options.chromePath)) throw new Error('does not start')
+    return { port: 1 }
+  })
+  const asked = (launch: ReturnType<typeof starting>) => launch.mock.calls.map(([options]) => options.chromePath)
+
+  it('is Google Chrome when that starts, and the tool is not tried', async () => {
+    const launch = starting(chromePath, toolPath)
+    expect((await startBrowser({ chromePath, toolPath, launch }))?.name).toBe('Google Chrome')
+    expect(asked(launch)).toEqual([chromePath])
+  })
+  it.each([['Chrome fails', chromePath, [chromePath, toolPath]], ['there is no Chrome', undefined, [toolPath]]])('is the tool\'s, in one process, when %s', async (_, chrome, tried) => {
+    const launch = starting(toolPath)
+    expect((await startBrowser({ chromePath: chrome, toolPath, launch }))?.name).toContain('one process')
+    expect(asked(launch)).toEqual(tried)
+    expect(launch.mock.lastCall?.[0].chromeFlags).toContain('--single-process')
+  })
+  it('is none when neither starts or is there', async () => {
+    expect(await startBrowser({ chromePath, toolPath, launch: starting() })).toBeNull()
+    expect(await startBrowser({ chromePath: undefined, toolPath: undefined, launch: starting() })).toBeNull()
   })
 })
 

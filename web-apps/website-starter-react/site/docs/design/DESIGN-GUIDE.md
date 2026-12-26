@@ -12,7 +12,7 @@ Work in this order. Write steps 1 to 6 in `DESIGN-PLAN.md` before any code.
 - Decide what the visitor must **see** before they trust or buy: the product, the work, the food, the place, the person. If there is such a subject, it leads the first screen, and the facts support it. If there is none, the facts lead.
 
 ## 2. Look at real work
-- Open 3 live sites with `node tools/kz-see/kz-see.mjs <url> --out <folder>` and look at the pictures: one from this trade, one from a neighbouring trade, and one from print-minded design (a museum, a publisher, a record label, a type foundry). If one blocks you, refuses or covers itself with a pop-up, skip it and choose another, once or twice. With no network or no browser, skip this step and work from this guide. Never get stuck here.
+- Open 3 live sites with `node tools/kz-see/kz-see.mjs <url> --out <folder>` and look at the pictures: one from this trade, one from a neighbouring trade, and one from print-minded design (a museum, a publisher, a record label, a type foundry). If one blocks you, refuses or covers itself with a pop-up, skip it and choose another, once or twice. With no network or no browser, or when the tool opens only pages on this computer, skip this step and work from this guide. Never get stuck here.
 - For each, write what it does with **structure**, not with colour: how the first screen is composed, how sections differ, what is very large and what is very small.
 - Never copy text, pictures or code.
 
