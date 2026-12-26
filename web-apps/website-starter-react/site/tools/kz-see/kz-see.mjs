@@ -109,13 +109,29 @@ function missingChecks(report) {
   return out
 }
 
+const REPORT = ['report.md', 'report.json']
+const OTHER_REPORT = ['kz-see-report.md', 'kz-see-report.json']
+
+/** Whether this tool wrote the report file: a person's own file of that name is never removed or written over. */
+function isOurs(file) {
+  try {
+    const text = fs.readFileSync(file, 'utf8')
+    return file.endsWith('.md') ? text.split('\n')[0] === '# kz-see report' : JSON.parse(text).tool === 'kz-see'
+  } catch {
+    return false
+  }
+}
+
 function writeReport(report, outDir, json) {
   report.finishedAt = new Date().toISOString()
   report.missing = missingChecks(report)
   const md = buildMarkdown(report)
   fs.mkdirSync(outDir, { recursive: true })
-  fs.writeFileSync(path.join(outDir, 'report.json'), JSON.stringify(report, null, 2))
-  fs.writeFileSync(path.join(outDir, 'report.md'), md)
+  const taken = REPORT.map((name) => path.join(outDir, name)).some((file) => fs.lstatSync(file, { throwIfNoEntry: false }) && !isOurs(file))
+  const [mdName, jsonName] = taken ? OTHER_REPORT : REPORT
+  fs.writeFileSync(path.join(outDir, jsonName), JSON.stringify(report, null, 2))
+  fs.writeFileSync(path.join(outDir, mdName), md)
+  if (taken) process.stderr.write(`kz-see: ${outDir} holds a report.md or report.json this tool did not write. It is left as it is; this report is in ${mdName} and ${jsonName}.\n`)
   process.stdout.write(md + '\n')
   if (json) process.stdout.write(JSON.stringify(report, null, 2) + '\n')
 }
@@ -129,7 +145,7 @@ async function main() {
   const notRun = `not run: the time limit of ${o.limit} s was reached`
   const outDir = path.resolve(o.out)
   // an earlier run's report must never stand in for this one, however this one ends
-  for (const name of ['report.md', 'report.json']) fs.rmSync(path.join(outDir, name), { force: true })
+  for (const file of [...REPORT, ...OTHER_REPORT].map((name) => path.join(outDir, name))) if (isOurs(file)) fs.rmSync(file, { force: true })
   await loadPackages()
   let origin, serverInfo = null
   if (/^https?:\/\//i.test(o.target)) {

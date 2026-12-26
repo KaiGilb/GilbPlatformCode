@@ -168,6 +168,40 @@ test('a refused run leaves no report of an earlier good one', async () => {
   for (const name of ['report.md', 'report.json']) assert.ok(!existsSync(join(good.out, name)), name)
 })
 
+test("a person's own report.md and report.json are left as they are", async () => {
+  const out = await mkdtemp(join(tmpdir(), 'kzsee-own-'))
+  const own = { 'report.md': '# My report\n', 'report.json': '{"tool":"mine"}\n' }
+  for (const [name, text] of Object.entries(own)) await writeFile(join(out, name), text)
+  const same = async () => { for (const [name, text] of Object.entries(own)) assert.equal(await readFile(join(out, name), 'utf8'), text, name) }
+  const refuse = () => runOwn('https://example.com', ['--out', out], { env: ONE })
+
+  assert.equal((await refuse()).status, 2)
+  await same()
+  const good = await runOwn(await site(PAGE), [...QUICK, '--out', out])
+  assert.equal(good.status, 0, good.stderr)
+  await same()
+  assert.match(await readFile(join(out, 'kz-see-report.md'), 'utf8'), /^# kz-see report\n/)
+  assert.equal(JSON.parse(await readFile(join(out, 'kz-see-report.json'), 'utf8')).tool, 'kz-see')
+  assert.match(good.stderr, /did not write.*kz-see-report\.md and kz-see-report\.json/)
+  // under the other name too, the tool's own old report does not stay
+  await refuse()
+  for (const name of ['kz-see-report.md', 'kz-see-report.json']) assert.ok(!existsSync(join(out, name)), name)
+  await same()
+})
+
+test('one file of another hand moves both halves of the report', async () => {
+  const dir = await site(PAGE)
+  for (const [theirs, free, text] of [['report.md', 'report.json', 'notes\n'], ['report.json', 'report.md', 'not json\n']]) {
+    const out = await mkdtemp(join(tmpdir(), 'kzsee-own-'))
+    await writeFile(join(out, theirs), text)
+    const r = await runOwn(dir, [...QUICK, '--out', out])
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(await readFile(join(out, theirs), 'utf8'), text)
+    assert.ok(!existsSync(join(out, free)), free)
+    for (const name of ['kz-see-report.md', 'kz-see-report.json']) assert.ok(existsSync(join(out, name)), name)
+  }
+})
+
 test('a page that is not there is not checked: the run says so', async () => {
   const r = await runOwn(await site(PAGE), ['--route', '/nothere', '--sizes', '400x600', '--schemes', 'light', '--dsf', '1'])
   assert.equal(r.status, 3, r.stderr)

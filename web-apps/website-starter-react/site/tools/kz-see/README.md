@@ -12,7 +12,7 @@ Needs a Playwright browser in the cache (`~/Library/Caches/ms-playwright`, `chro
 
     node tools/kz-see/kz-see.mjs <dir|http(s)-url> [--out dir] [--route /p]... [--sizes 375x812,360x640,1280x800] [--schemes light,dark] [--dsf 2] [--no-axe] [--lighthouse] [--click sel]... [--scroll px]... [--type sel=text]... [--timeout 20000] [--limit 100] [--json] [--auth user:pass]
 
-Output in `--out` (default `./.kz-see`): `<route-slug>/<w>x<h>-<scheme>-{full,fold}.png`, `report.json`, `report.md` (also printed). Open the PNGs listed in the Images section.
+Output in `--out` (default `./.kz-see`): `<route-slug>/<w>x<h>-<scheme>-{full,fold}.png`, `report.json`, `report.md` (also printed). A `report.md` or `report.json` there that the tool did not write is left alone: the report then goes to `kz-see-report.md` and `kz-see-report.json`. Open the PNGs listed in the Images section.
 
 ### Routes
 
