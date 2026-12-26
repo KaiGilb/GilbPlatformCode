@@ -2,12 +2,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { startStaticServer } from './lib/server.mjs'
-import { launchBrowser } from './lib/browser.mjs'
+import { openBrowser, within } from './lib/browser.mjs'
 import { captureCombo, axeScan, assignSlugs } from './lib/capture.mjs'
 import { buildMarkdown } from './lib/report.mjs'
-import { runLighthouse, killLighthouseChrome } from './lib/lighthouse.mjs'
+import { runLighthouse, killLighthouseChrome, PRESETS } from './lib/lighthouse.mjs'
 
-const USAGE = 'usage: kz-see.mjs <dir|http(s)-url> [--out dir] [--route /p]... [--sizes 375x812,...] [--schemes light,dark] [--dsf n] [--no-axe] [--lighthouse] [--click sel]... [--scroll px]... [--type sel=text]... [--timeout ms] [--json] [--auth user:pass]'
+const USAGE = 'usage: kz-see.mjs <dir|http(s)-url> [--out dir] [--route /p]... [--sizes 375x812,...] [--schemes light,dark] [--dsf n] [--no-axe] [--lighthouse] [--click sel]... [--scroll px]... [--type sel=text]... [--timeout ms] [--limit seconds] [--json] [--auth user:pass]'
 
 /** 'sel=text': split at the first '=' outside [...] and (...), so input[name=q]=hello works. */
 function parseType(v) {
@@ -22,7 +22,7 @@ function parseType(v) {
 }
 
 function parseArgs(argv) {
-  const o = { out: './.kz-see', routes: [], sizes: '375x812,360x640,1280x800', schemes: 'light,dark', dsf: 2, axe: true, lighthouse: false, actions: [], timeout: 30000, json: false, auth: null, target: null }
+  const o = { out: './.kz-see', routes: [], sizes: '375x812,360x640,1280x800', schemes: 'light,dark', dsf: 2, axe: true, lighthouse: false, actions: [], timeout: 20000, limit: 100, json: false, auth: null, target: null }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     const val = () => { if (i + 1 >= argv.length) throw new Error(`missing value for ${a}`); return argv[++i] }
@@ -32,6 +32,7 @@ function parseArgs(argv) {
     else if (a === '--schemes') o.schemes = val()
     else if (a === '--dsf') o.dsf = Number(val())
     else if (a === '--timeout') o.timeout = Number(val())
+    else if (a === '--limit') o.limit = Number(val())
     else if (a === '--no-axe') o.axe = false
     else if (a === '--json') o.json = true
     else if (a === '--auth') o.auth = val()
@@ -58,6 +59,7 @@ function parseArgs(argv) {
   o.schemes = o.schemes.split(',').map((s) => s.trim())
   for (const s of o.schemes) if (!['light', 'dark'].includes(s)) throw new Error(`bad scheme ${s}`)
   if (!(o.dsf > 0) || !(o.timeout > 0)) throw new Error('--dsf and --timeout must be positive numbers')
+  if (!(o.limit > 0)) throw new Error('--limit must be a positive number of seconds')
   return o
 }
 
@@ -73,78 +75,139 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, async () => { signalCode = sig === 'SIGINT' ? 130 : 143; await cleanup(); process.exit(signalCode) })
 }
 
+/** Three at a time: quick, without a crowd of browsers. */
+async function threeAtATime(items, work) {
+  let next = 0
+  const worker = async () => { while (next < items.length && !signalCode) { const i = next++; await work(items[i], i) } }
+  await Promise.all([worker(), worker(), worker()])
+}
+
+/** Every check that was asked for and has no result. */
+function missingChecks(report) {
+  const out = []
+  for (const c of report.combos) if (c.error) out.push(`${c.route} ${c.width}x${c.height} ${c.scheme}: ${c.error}`)
+  for (const a of report.axe) if (a.error) out.push(`axe ${a.route} ${a.scheme}: ${a.error}`)
+  if (report.options.lighthouse) {
+    const lh = report.lighthouse
+    for (const route of report.options.routes) for (const preset of PRESETS) {
+      const run = lh?.runs?.find((x) => x.route === route && x.preset === preset)
+      const error = lh?.error || (run ? run.error : 'not run')
+      if (error) out.push(`lighthouse ${route} ${preset}: ${error}`)
+    }
+  }
+  return out
+}
+
+function writeReport(report, outDir, json) {
+  report.finishedAt = new Date().toISOString()
+  report.missing = missingChecks(report)
+  const md = buildMarkdown(report)
+  fs.mkdirSync(outDir, { recursive: true })
+  fs.writeFileSync(path.join(outDir, 'report.json'), JSON.stringify(report, null, 2))
+  fs.writeFileSync(path.join(outDir, 'report.md'), md)
+  process.stdout.write(md + '\n')
+  if (json) process.stdout.write(JSON.stringify(report, null, 2) + '\n')
+}
+
+/** Returns the exit code, or null when the last guard has taken over. */
 async function main() {
-  const o = parseArgs(process.argv.slice(2))
+  const started = Date.now()
+  let o
+  try { o = parseArgs(process.argv.slice(2)) } catch (e) { e.wrongCall = true; throw e }
+  const left = () => started + o.limit * 1000 - Date.now()
+  const notRun = `not run: the time limit of ${o.limit} s was reached`
   const outDir = path.resolve(o.out)
   let origin, serverInfo = null
   if (/^https?:\/\//i.test(o.target)) {
     origin = o.target.replace(/\/+$/, '')
   } else {
     const dir = path.resolve(o.target)
-    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error(`target directory not found: ${dir}`)
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw Object.assign(new Error(`target directory not found: ${dir}`), { wrongCall: true })
     server = await startStaticServer(dir)
     origin = server.origin
     serverInfo = { host: '127.0.0.1', port: server.port, root: server.root }
   }
   // credentials are only ever sent to the target's own origin
   const auth = o.auth ? { ...o.auth, origin: new URL(origin).origin } : null
-  const launched = await launchBrowser()
-  browser = launched.browser
-  fs.mkdirSync(outDir, { recursive: true })
 
+  // every check is listed as not run from the start, so the report is honest whenever it is written
   const slugs = assignSlugs(o.routes)
   const slugOf = Object.fromEntries(slugs.map((x) => [x.route, x.slug]))
+  const pictures = []
+  for (const route of o.routes) for (const { w, h } of o.sizes) for (const scheme of o.schemes) pictures.push({ route, w, h, scheme })
+  const widest = o.sizes.reduce((a, b) => (b.w > a.w ? b : a))
+  const scans = []
+  if (o.axe) for (const route of o.routes) for (const scheme of o.schemes) scans.push({ route, scheme })
   const report = {
     tool: 'kz-see', startedAt: new Date().toISOString(), target: o.target, origin,
-    server: serverInfo, browser: { channel: launched.channel, version: browser.version(), fallbackErrors: launched.fallbackErrors },
-    options: { routes: o.routes, sizes: o.sizes, schemes: o.schemes, dsf: o.dsf, axe: o.axe, lighthouse: o.lighthouse, actions: o.actions, timeout: o.timeout, auth: o.auth ? `${o.auth.username}:***` : null },
-    combos: [], axe: [], routeFolders: slugs,
+    server: serverInfo, browser: { channel: null, version: null, mode: null, fallbackErrors: [] },
+    options: { routes: o.routes, sizes: o.sizes, schemes: o.schemes, dsf: o.dsf, axe: o.axe, lighthouse: o.lighthouse, actions: o.actions, timeout: o.timeout, limit: o.limit, auth: o.auth ? `${o.auth.username}:***` : null },
+    combos: pictures.map(({ route, w, h, scheme }) => ({ route, width: w, height: h, scheme, error: notRun })),
+    axe: scans.map(({ route, scheme }) => ({ route, scheme, width: widest.w, error: notRun })),
+    routeFolders: slugs,
   }
-  for (const route of o.routes) for (const { w, h } of o.sizes) for (const scheme of o.schemes) {
-    if (signalCode) break
+  if (o.lighthouse) report.lighthouse = { error: notRun }
+
+  // the last guard: something did not give up when it should have
+  let guardFired = false
+  const lastGuard = setTimeout(async () => {
+    if (signalCode) return
+    guardFired = true
+    try { writeReport(report, outDir, o.json) } catch (e) { process.stderr.write(`kz-see: ${e.message}\n`) }
+    await within(5000, 'cleaning up', cleanup()).catch(() => {})
+    process.exit(3)
+  }, Math.min(o.limit * 1000 + 10000, 2 ** 31 - 1))
+
+  browser = await openBrowser()
+  report.browser = { channel: browser.channel, version: browser.version, mode: browser.mode, fallbackErrors: browser.fallbackErrors }
+  const host = new URL(origin).hostname
+  if (browser.mode === 'one-process' && !['localhost', '127.0.0.1', '[::1]'].includes(host)) {
+    throw new Error(`in this sandbox the browser runs in one process, which is less protected, so it opens only pages on this computer, not ${origin}. Give the built folder, or check that address outside the chat.`)
+  }
+  fs.mkdirSync(outDir, { recursive: true })
+
+  const check = async (list, i, what, work) => {
+    if (left() <= 0) return
     try {
-      report.combos.push(await captureCombo(browser, { url: origin + route, route, slug: slugOf[route], actions: o.actions, w, h, scheme, dsf: o.dsf, timeout: o.timeout, outDir, auth }))
+      list[i] = await browser.use(work, Math.min(30000, left()), what)
     } catch (e) {
-      report.combos.push({ route, width: w, height: h, scheme, error: String(e.message || e).split('\n')[0] })
+      const { error: _, ...which } = list[i]
+      list[i] = { ...which, error: String(e.message || e).split('\n')[0] }
     }
   }
-  if (o.axe) {
-    const widest = o.sizes.reduce((a, b) => (b.w > a.w ? b : a))
-    for (const route of o.routes) for (const scheme of o.schemes) {
-      if (signalCode) break
-      try {
-        report.axe.push(await axeScan(browser, { url: origin + route, route, w: widest.w, h: widest.h, scheme, dsf: 1, timeout: o.timeout, auth }))
-      } catch (e) {
-        report.axe.push({ route, scheme, width: widest.w, error: String(e.message || e).split('\n')[0] })
-      }
-    }
-  }
-  if (o.lighthouse && !signalCode) {
-    await browser.close().catch(() => {}) // free the machine for Lighthouse's timings
+  const another = (fn) => browser.use(fn, Math.min(30000, left()), 'the long picture')
+  await threeAtATime(pictures, ({ route, w, h, scheme }, i) => check(report.combos, i, 'the picture', (b) =>
+    captureCombo(b, { url: origin + route, route, slug: slugOf[route], actions: o.actions, w, h, scheme, dsf: o.dsf, timeout: o.timeout, outDir, auth, another })))
+  await threeAtATime(scans, ({ route, scheme }, i) => check(report.axe, i, 'the axe scan', (b) =>
+    axeScan(b, { url: origin + route, route, w: widest.w, h: widest.h, scheme, dsf: 1, timeout: o.timeout, auth })))
+  if (o.lighthouse && !signalCode && !guardFired) {
+    await browser.close() // free the machine for Lighthouse's timings
     try {
-      report.lighthouse = await runLighthouse({ origin, routes: slugs, outDir, isCancelled: () => !!signalCode, auth })
+      report.lighthouse = await runLighthouse({ origin, routes: slugs, outDir, isCancelled: () => !!signalCode, auth, oneProcess: browser.mode === 'one-process', left })
+      for (const run of report.lighthouse.runs || []) if (run.notRun) run.error = notRun
+      if (report.lighthouse.runs?.every((run) => run.notRun)) report.lighthouse.error = notRun
     } catch (e) {
       report.lighthouse = { error: String(e.message || e).split('\n')[0] }
     }
   }
+  if (guardFired) return null
+  clearTimeout(lastGuard)
   if (!auth && report.combos.some((c) => c.status === 401)) {
     process.stderr.write(`kz-see: ${origin} answered 401: it is locked; pass --auth user:pass or set KZ_SEE_AUTH.\n`)
   }
-  if (signalCode) return
-  report.finishedAt = new Date().toISOString()
-  const md = buildMarkdown(report)
-  fs.writeFileSync(path.join(outDir, 'report.json'), JSON.stringify(report, null, 2))
-  fs.writeFileSync(path.join(outDir, 'report.md'), md)
-  process.stdout.write(md + '\n')
-  if (o.json) process.stdout.write(JSON.stringify(report, null, 2) + '\n')
+  if (signalCode) return null
+  writeReport(report, outDir, o.json)
+  return report.missing.length ? 3 : 0
 }
 
 try {
-  await main()
-  await cleanup()
-  if (!signalCode) process.exit(0)
+  const code = await main()
+  if (code !== null) {
+    await cleanup()
+    if (!signalCode) process.exit(code)
+  }
 } catch (e) {
-  process.stderr.write(`kz-see: ${e.message}\n${USAGE}\n`)
+  process.stderr.write(`kz-see: ${e.message}\n${e.wrongCall ? USAGE + '\n' : ''}`)
   await cleanup()
   process.exit(signalCode || 2)
 }
