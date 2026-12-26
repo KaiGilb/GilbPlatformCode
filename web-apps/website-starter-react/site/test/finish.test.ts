@@ -108,7 +108,22 @@ describe('finishing step', () => {
     expect(() => read('old.txt')).toThrow()
   })
 
-  it('empties dist but for the .claude folders, at any depth', () => {
+  /** A chat's sandbox forbids making a folder named .claude: the tests that make one cannot run there. */
+  function claudeForbidden() {
+    const dir = scratch('claude')
+    folders.push(dir)
+    try {
+      mkdirSync(join(dir, '.claude'))
+      return false
+    } catch (e) {
+      if (['EPERM', 'EACCES'].includes((e as NodeJS.ErrnoException).code ?? '')) return true
+      throw e
+    }
+  }
+  const noClaude = claudeForbidden()
+  const why = noClaude ? ' (skipped: this sandbox forbids making a .claude folder)' : ''
+
+  it.skipIf(noClaude)(`empties dist but for the .claude folders, at any depth${why}`, () => {
     const root = site()
     writeFiles(root, { 'dist/old.html': 'old', 'dist/assets/old.js': 'old' })
     for (const folder of ['dist/.claude/.cc-writes', 'dist/about/.claude']) mkdirSync(join(root, folder), { recursive: true })
@@ -117,13 +132,13 @@ describe('finishing step', () => {
     for (const kept of ['.claude/.cc-writes', 'about/.claude', 'index.html', '404.html']) expect(existsSync(join(root, 'dist', kept))).toBe(true)
   })
 
-  it('stops at a file in .claude, which would be published', () => {
+  it.skipIf(noClaude)(`stops at a file in .claude, which would be published${why}`, () => {
     const root = site()
     writeFiles(root, { 'dist/.claude/.cc-writes/note.txt': 'x' })
     expect(() => finish({ root })).toThrow('dist/.claude/.cc-writes/note.txt would be published with the site. Delete it, then build again.')
   })
 
-  it.skipIf(process.platform === 'win32')('passes when .claude cannot be removed', () => {
+  it.skipIf(noClaude || process.platform === 'win32')(`passes when .claude cannot be removed${why}`, () => {
     const root = site()
     const locked = join(root, 'dist/.claude')
     mkdirSync(join(locked, '.cc-writes'), { recursive: true })
