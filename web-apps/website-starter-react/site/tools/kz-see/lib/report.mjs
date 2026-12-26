@@ -2,7 +2,15 @@ export function buildMarkdown(r) {
   const L = []
   L.push('# kz-see report', '')
   L.push(`Target: ${r.target}${r.server ? ` (served at 127.0.0.1:${r.server.port})` : ''}`)
-  L.push(`Browser: ${r.browser.channel} ${r.browser.version}`, '')
+  const way = r.browser.mode === 'one-process' ? `one process (${r.browser.why})` : 'the normal way'
+  L.push(r.browser.mode ? `Browser: ${r.browser.channel} ${r.browser.version}, ${way}` : 'Browser: none started')
+  const total = r.combos.length + r.axe.length + (r.options.lighthouse ? r.options.routes.length * 2 : 0)
+  if (r.missing.length) {
+    L.push(`INCOMPLETE: ${r.missing.length} of ${total} checks are missing. Do not call the site checked.`)
+    for (const m of r.missing) L.push(`- ${m}`)
+    if (r.missing.some((m) => m.includes('not run: the time limit'))) L.push('Check fewer pages at a time, or give more time with --limit <seconds>.')
+  } else L.push(`All ${total} checks were run.`)
+  L.push('')
   if (r.routeFolders?.length > 1) {
     L.push('Routes: ' + r.routeFolders.map((x) => `${x.route} -> ${x.slug}/`).join(', '), '')
   }

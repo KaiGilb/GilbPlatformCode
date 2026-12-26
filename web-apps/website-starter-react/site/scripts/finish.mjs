@@ -1,7 +1,7 @@
 // The finishing step, after the React Router build: build/client -> dist/.
 // Puts each page's style inside the page, removes scripts the page does not need, adds the
 // scripts of the parts it holds, and writes sitemap.xml, robots.txt, 404.html and _routes.json.
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, posix, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parse } from 'node-html-parser'
@@ -190,6 +190,37 @@ function writeFeeds(out, heads, siteUrl) {
   }
 }
 
+/**
+ * Removes everything in a folder but the folders named .claude and the folders that lead to one; says
+ * whether something was left. Claude Code puts an empty .claude folder where it runs a command, and its
+ * sandbox lets no command remove it.
+ */
+export function emptyFolder(dir) {
+  let left = false
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name)
+    // A link is no folder here, so it is removed and never followed.
+    if (!entry.isDirectory()) rmSync(path, { force: true })
+    else if (entry.name === '.claude' || emptyFolder(path)) left = true
+    else rmdirSync(path)
+  }
+  return left
+}
+
+/** dist/ for a new build: empty, but for .claude folders, which may hold no file: it would be published. */
+function clearOutput(out) {
+  const found = lstatSync(out, { throwIfNoEntry: false })
+  if (found && !found.isDirectory()) rmSync(out)
+  else if (found && emptyFolder(out)) {
+    const file = readdirSync(out, { recursive: true, withFileTypes: true }).find((entry) => !entry.isDirectory())
+    if (file) {
+      const name = relative(out, join(file.parentPath, file.name)).replaceAll('\\', '/')
+      throw new Error(`dist/${name} would be published with the site. Delete it, then build again.`)
+    }
+  }
+  mkdirSync(out, { recursive: true })
+}
+
 export function finish({ root = process.cwd() } = {}) {
   const settings = readSettings(root)
   const { brand } = readTokens(root)
@@ -198,8 +229,7 @@ export function finish({ root = process.cwd() } = {}) {
   const out = join(root, 'dist')
   if (!existsSync(join(from, 'index.html'))) throw new Error('build/client has no index.html. Run the React Router build first.')
 
-  rmSync(out, { recursive: true, force: true })
-  mkdirSync(out, { recursive: true })
+  clearOutput(out)
   cpSync(from, out, { recursive: true })
   for (const extra of ['__spa-fallback.html', '.vite']) rmSync(join(out, extra), { recursive: true, force: true })
   // For a site with no logo. A public/icon.svg of the owner's is already here, copied by the build.

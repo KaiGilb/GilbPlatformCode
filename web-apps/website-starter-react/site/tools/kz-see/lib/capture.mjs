@@ -28,11 +28,12 @@ function credsOption(auth) {
   return auth ? { httpCredentials: { username: auth.username, password: auth.password, origin: auth.origin } } : {}
 }
 
-async function newPage(browser, w, h, scheme, dsf, auth) {
+async function newPage(browser, w, h, scheme, dsf, auth, timeout) {
   const context = await browser.newContext({
     viewport: { width: w, height: h }, deviceScaleFactor: dsf, colorScheme: scheme, ...credsOption(auth),
   })
   const page = await context.newPage()
+  page.setDefaultTimeout(timeout) // screenshots and other waits get the run's timeout too
   const rec = { console: [], pageErrors: [], failed: [] }
   page.on('console', (m) => { if (m.type() === 'error') rec.console.push({ text: m.text(), url: m.location()?.url || '' }) })
   page.on('pageerror', (e) => rec.pageErrors.push(String(e.message || e)))
@@ -100,11 +101,15 @@ export async function loadLazyImages(page) {
 
 export async function captureCombo(browser, o) {
   const { url, route, w, h, scheme, dsf, timeout, outDir, slug = routeSlug(route), actions = [], auth } = o
+  // the long-page shot needs a second context, which a one-process browser cannot give (it crashes): ask for another browser
+  const another = o.another || ((fn) => fn(browser))
   const res = { route, slug, width: w, height: h, scheme }
-  const { context, page, rec } = await newPage(browser, w, h, scheme, dsf, auth)
+  const { context, page, rec } = await newPage(browser, w, h, scheme, dsf, auth, timeout)
   try {
     const resp = await page.goto(url, { waitUntil: 'load', timeout })
     res.status = resp ? resp.status() : null
+    // pictures of an error page are kept, but the page asked for was not checked
+    if (res.status >= 400) res.error = `the page answered ${res.status}`
     await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {})
     await settle(page)
     if (actions.length) res.actions = await applyActions(page, actions)
@@ -144,16 +149,19 @@ export async function captureCombo(browser, o) {
     if (fullHeight * dsf > MAX_PX) {
       const reduced = Math.floor((MAX_PX / fullHeight) * 100) / 100
       res.fullScale = Math.min(dsf, reduced)
-      const c2 = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: res.fullScale, colorScheme: scheme, reducedMotion: 'reduce', ...credsOption(auth) })
-      try {
-        const p2 = await c2.newPage()
-        await p2.goto(url, { waitUntil: 'load', timeout })
-        await p2.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {})
-        await settle(p2)
-        await applyActions(p2, actions)
-        await loadLazyImages(p2)
-        await p2.screenshot(opts)
-      } finally { await c2.close().catch(() => {}) }
+      await another(async (b2) => {
+        const c2 = await b2.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: res.fullScale, colorScheme: scheme, reducedMotion: 'reduce', ...credsOption(auth) })
+        try {
+          const p2 = await c2.newPage()
+          p2.setDefaultTimeout(timeout)
+          await p2.goto(url, { waitUntil: 'load', timeout })
+          await p2.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {})
+          await settle(p2)
+          await applyActions(p2, actions)
+          await loadLazyImages(p2)
+          await p2.screenshot(opts)
+        } finally { await c2.close().catch(() => {}) }
+      })
       res.fullScaleNote = `scrollHeight ${fullHeight}px * dsf ${dsf} > ${MAX_PX}; captured at dsf ${res.fullScale}`
     } else {
       await page.screenshot(opts)
@@ -174,9 +182,11 @@ export async function captureCombo(browser, o) {
 export async function axeScan(browser, o) {
   const { url, route, w, h, scheme, dsf, timeout, auth } = o
   const res = { route, scheme, width: w }
-  const { context, page } = await newPage(browser, w, h, scheme, dsf, auth)
+  const { context, page } = await newPage(browser, w, h, scheme, dsf, auth, timeout)
   try {
-    await page.goto(url, { waitUntil: 'load', timeout })
+    const resp = await page.goto(url, { waitUntil: 'load', timeout })
+    res.status = resp ? resp.status() : null
+    if (res.status >= 400) res.error = `the page answered ${res.status}`
     await settle(page)
     await page.addScriptTag({ path: AXE_PATH })
     const r = await page.evaluate(async () => {
