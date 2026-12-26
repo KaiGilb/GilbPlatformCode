@@ -42,7 +42,7 @@ export function summary(lhr) {
 }
 
 const CHROME = 'Google Chrome'
-const NO_BROWSER = 'Lighthouse not run: no browser starts here. Run "npm ci" in tools/kz-see once and try again (tools/kz-see/README.md).'
+const NO_BROWSER = 'Lighthouse not run: no browser starts here. Run "npm ci" in tools/kz-see once, then "node tools/kz-see/kz-see.mjs ./dist": it says what is missing.'
 const RUN_MS = 45_000
 
 /** A running browser for Lighthouse: Google Chrome, else the one of tools/kz-see in one process (a chat's sandbox stops Chrome's helper processes). */
@@ -60,6 +60,40 @@ export async function startBrowser({ chromePath, toolPath, launch }) {
     }
   }
   return null
+}
+
+/** The one browser in use. A way that worked is used from then on, so a Chrome that does not start is tried once. */
+export function browserKeeper({ chromePath, toolPath, launch }) {
+  let ways = { chromePath, toolPath }
+  let running = null
+  const close = async () => {
+    const old = running
+    running = null
+    await old?.chrome.kill()
+  }
+  return {
+    get running() { return running },
+    close,
+    /** A new browser in place of the one running; null when none starts. */
+    async fresh() {
+      await close()
+      running = await startBrowser({ ...ways, launch })
+      if (running) ways = running.name === CHROME ? { chromePath: ways.chromePath } : { toolPath: ways.toolPath }
+      return running
+    },
+  }
+}
+
+/** The work for each page, each with a fresh browser; the one already running serves the first. */
+export async function eachPage(pages, keeper, work) {
+  for (const page of pages) {
+    if (!keeper.running && !(await keeper.fresh())) throw new Error(`${page}: ${NO_BROWSER}`)
+    try {
+      await work(page)
+    } finally {
+      await keeper.close()
+    }
+  }
 }
 
 /** The browser tools/kz-see draws with. That tool has its own npm ci, without which there is none. */
@@ -88,31 +122,29 @@ async function main() {
   const { default: lighthouse } = await import('lighthouse')
   const { launch, killAll } = await import('chrome-launcher')
 
-  let ways = { chromePath, toolPath: await toolBrowser() }
-  let browser = null
-  const open = async () => {
-    browser = await startBrowser({
-      ...ways,
-      // A Chrome that never got ready stays running unless it is stopped here.
-      launch: (options) => launch(options).catch((error) => { killAll(); throw error }),
+  const toolPath = await toolBrowser()
+  let server
+  // Stopped from outside: nothing this started may stay. Ahead of any start, so none is missed.
+  for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+    process.once(signal, () => {
+      killAll()
+      server?.kill()
+      process.exit(code)
     })
-    return browser
   }
-  const close = async () => {
-    const running = browser
-    browser = null
-    await running?.chrome.kill()
-  }
-  if (!(await open())) {
+  const keeper = browserKeeper({
+    chromePath,
+    toolPath,
+    // A Chrome that never got ready stays running unless it is stopped here. The signals are handled above.
+    launch: (options) => launch({ ...options, handleSIGINT: false }).catch((error) => { killAll(); throw error }),
+  })
+  if (!(await keeper.fresh())) {
     console.log(NO_BROWSER)
     process.exitCode = 1
     return
   }
-  console.log(`Browser: ${browser.name}`)
-  // The way that worked is used from here on, so a Chrome that does not start is tried once.
-  ways = browser.name === CHROME ? { chromePath: ways.chromePath } : { toolPath: ways.toolPath }
+  console.log(`Browser: ${keeper.running.name}`)
 
-  let server
   let failed = false
   try {
     server = spawn(process.execPath, ['scripts/preview.mjs'], { env: { ...process.env, PORT: '5196' }, stdio: ['ignore', 'pipe', 'inherit'] })
@@ -120,14 +152,10 @@ async function main() {
       server.stdout.once('data', (data) => resolve(/http:\/\/localhost:\d+/.exec(String(data))[0]))
       server.once('exit', () => reject(new Error('The preview server did not start.')))
     })
-    const restart = async (page) => {
-      await close()
-      if (!(await open())) throw new Error(`${page}: ${NO_BROWSER}`)
-    }
     const measure = async (page) => {
       for (let attempt = 0; attempt < 2; attempt++) {
-        if (attempt) await restart(page)
-        const done = await inTime(RUN_MS, lighthouse(`${origin}${page}`, { port: browser.chrome.port, output: 'json', logLevel: 'error', onlyCategories: CATEGORIES }))
+        if (attempt && !(await keeper.fresh())) throw new Error(`${page}: ${NO_BROWSER}`)
+        const done = await inTime(RUN_MS, lighthouse(`${origin}${page}`, { port: keeper.running.chrome.port, output: 'json', logLevel: 'error', onlyCategories: CATEGORIES }))
         if (done) return done.lhr
       }
       throw new Error(`${page}: Lighthouse gave no answer in ${RUN_MS / 1000} s`)
@@ -136,25 +164,23 @@ async function main() {
     const width = Math.max(4, ...pages.map((p) => p.length))
     const row = (cells) => cells.map((c, i) => (i === 0 ? String(c).padEnd(width) : String(c).padStart(8))).join(' ')
     console.log(row(['Page', 'Speed', 'Access.', 'Practice', 'SEO', 'LCP s', 'Shift', 'Total KB', 'Pic. KB', 'JS KB']))
-    for (const page of pages) {
+    await eachPage(pages, keeper, async (page) => {
       const results = []
       const hidden = isHidden(await (await fetch(`${origin}${page}`)).text())
-      if (!browser) await restart(page)
       for (let i = 0; i < runs; i++) {
         const lhr = await measure(page)
         if (lhr.runtimeError) throw new Error(`${page}: ${lhr.runtimeError.message}`)
         results.push(lhr)
       }
-      await close() // a fresh browser for each page
       const s = summary(middleRun(results))
       // SEO is the last of the four.
       const shown = hidden ? [...s.scores.slice(0, 3), '-'] : s.scores
       console.log(row([page, ...shown, s.lcp.toFixed(2), s.cls.toFixed(3), s.total.toFixed(0), s.pictures.toFixed(0), s.scripts.toFixed(0)]))
       if (shown.some((score) => score !== '-' && score < 95)) failed = true
-    }
+    })
     console.log(`\nMiddle of ${runs} runs by largest paint.${failed ? ' A score is under 95.' : ''}`)
   } finally {
-    await close()
+    await keeper.close()
     server?.kill()
   }
   process.exitCode = failed ? 1 : 0

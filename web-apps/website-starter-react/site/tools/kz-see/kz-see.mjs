@@ -1,11 +1,22 @@
 #!/usr/bin/env node
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { startStaticServer } from './lib/server.mjs'
-import { openBrowser, within } from './lib/browser.mjs'
 import { captureCombo, axeScan, assignSlugs } from './lib/capture.mjs'
 import { buildMarkdown } from './lib/report.mjs'
-import { runLighthouse, killLighthouseChrome, PRESETS } from './lib/lighthouse.mjs'
+
+// these two need the tool's packages, so they are loaded late: without npm ci there is a clear line, not a stack
+let openBrowser, within, runLighthouse, killLighthouseChrome, PRESETS
+async function loadPackages() {
+  try {
+    ({ openBrowser, within } = await import('./lib/browser.mjs'))
+    ;({ runLighthouse, killLighthouseChrome, PRESETS } = await import('./lib/lighthouse.mjs'))
+  } catch (e) {
+    if (e.code !== 'ERR_MODULE_NOT_FOUND' || !e.message.startsWith('Cannot find package')) throw e
+    throw new Error(`its packages are not installed. Run once: cd "${path.dirname(fileURLToPath(import.meta.url))}" && npm ci`)
+  }
+}
 
 const USAGE = 'usage: kz-see.mjs <dir|http(s)-url> [--out dir] [--route /p]... [--sizes 375x812,...] [--schemes light,dark] [--dsf n] [--no-axe] [--lighthouse] [--click sel]... [--scroll px]... [--type sel=text]... [--timeout ms] [--limit seconds] [--json] [--auth user:pass]'
 
@@ -68,7 +79,7 @@ let browser = null
 let closing = null
 let signalCode = 0
 function cleanup() {
-  closing ??= Promise.allSettled([browser?.close(), server?.close(), killLighthouseChrome()])
+  closing ??= Promise.allSettled([browser?.close(), server?.close(), killLighthouseChrome?.()])
   return closing
 }
 for (const sig of ['SIGINT', 'SIGTERM']) {
@@ -91,7 +102,7 @@ function missingChecks(report) {
     const lh = report.lighthouse
     for (const route of report.options.routes) for (const preset of PRESETS) {
       const run = lh?.runs?.find((x) => x.route === route && x.preset === preset)
-      const error = lh?.error || (run ? run.error : 'not run')
+      const error = run?.error || lh?.error || (run ? undefined : 'not run')
       if (error) out.push(`lighthouse ${route} ${preset}: ${error}`)
     }
   }
@@ -117,6 +128,9 @@ async function main() {
   const left = () => started + o.limit * 1000 - Date.now()
   const notRun = `not run: the time limit of ${o.limit} s was reached`
   const outDir = path.resolve(o.out)
+  // an earlier run's report must never stand in for this one, however this one ends
+  for (const name of ['report.md', 'report.json']) fs.rmSync(path.join(outDir, name), { force: true })
+  await loadPackages()
   let origin, serverInfo = null
   if (/^https?:\/\//i.test(o.target)) {
     origin = o.target.replace(/\/+$/, '')
@@ -159,7 +173,7 @@ async function main() {
   }, Math.min(o.limit * 1000 + 10000, 2 ** 31 - 1))
 
   browser = await openBrowser()
-  report.browser = { channel: browser.channel, version: browser.version, mode: browser.mode, fallbackErrors: browser.fallbackErrors }
+  report.browser = { channel: browser.channel, version: browser.version, mode: browser.mode, why: browser.why, fallbackErrors: browser.fallbackErrors }
   const host = new URL(origin).hostname
   if (browser.mode === 'one-process' && !['localhost', '127.0.0.1', '[::1]'].includes(host)) {
     throw new Error(`in this sandbox the browser runs in one process, which is less protected, so it opens only pages on this computer, not ${origin}. Give the built folder, or check that address outside the chat.`)

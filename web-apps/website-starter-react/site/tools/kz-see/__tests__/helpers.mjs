@@ -59,10 +59,10 @@ export const report = async (out) => JSON.parse(await readFile(join(out, 'report
 export const near = (px, want, tol = 8) => px.every((v, i) => Math.abs(v - want[i]) <= tol)
 
 /** A run with its own TMPDIR: the browser's profile lies in it, so its processes can be told from others. */
-export async function runOwn(target, args = [], { env = {}, wrap = [] } = {}) {
+export async function runOwn(target, args = [], { env = {}, wrap = [], cli = CLI } = {}) {
   const tmp = await mkdtemp(join(tmpdir(), 'kzsee-run-'))
   const out = join(tmp, 'out')
-  const cmd = [...wrap, process.execPath, CLI, target, '--out', out, ...args]
+  const cmd = [...wrap, process.execPath, cli, target, '--out', out, ...args]
   const t = Date.now()
   const r = spawnSync(cmd[0], cmd.slice(1), { encoding: 'utf8', timeout: 120000, env: { ...process.env, ...env, TMPDIR: tmp } })
   return { ...r, ms: Date.now() - t, out, tmp }

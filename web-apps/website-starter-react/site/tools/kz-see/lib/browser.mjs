@@ -54,7 +54,8 @@ export async function openBrowser() {
     throw new Error(`there is no browser for this tool on this computer yet. Ask the person to paste this in Terminal once (about 100 MB): cd "${TOOL_DIR}" && npx playwright-core install chromium-headless-shell`)
   }
   const errors = []
-  if (process.env.KZ_SEE_ONE_PROCESS !== '1') {
+  const asked = process.env.KZ_SEE_ONE_PROCESS === '1'
+  if (!asked) {
     const attempts = [
       ['chromium-headless-shell', { channel: 'chromium-headless-shell' }],
       ['chromium', { channel: 'chromium' }],
@@ -87,7 +88,7 @@ export async function openBrowser() {
     if (proof) await shut(proof)
   }
   return {
-    mode: 'one-process', channel: 'chromium-headless-shell', version: proof.version(), fallbackErrors: errors,
+    mode: 'one-process', why: asked ? 'KZ_SEE_ONE_PROCESS=1' : 'the normal way does not start here', channel: 'chromium-headless-shell', version: proof.version(), fallbackErrors: errors,
     // a one-process browser waits for ever (or crashes) when asked for a second context, so each use gets its own browser
     async use(fn, ms, what) {
       const fresh = await launchOneProcess()

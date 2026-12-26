@@ -29,7 +29,7 @@ Repeatable, applied in the order given, after load and before the screenshots an
 
 ### Locked targets (`--auth user:pass`, or env `KZ_SEE_AUTH`)
 
-For a preview that asks for HTTP Basic auth (the locked preview, any username). Prefer `KZ_SEE_AUTH` on shared machines: a `--auth` flag is visible to other users in the process list (`ps`). The flag wins over the env var; the split is at the FIRST colon, so the password may contain colons. Playwright gets `httpCredentials` restricted to the target's origin, so third-party requests never see them. Lighthouse drives its own Chrome and gets `extraHeaders: { Authorization: Basic ... }`; known limit: Lighthouse sends extra headers to every request of the page, third-party ones included (use it on pages with no third-party calls, or skip `--lighthouse`). The password is never printed or written: the report shows `auth: "<user>:***"`, and the saved Lighthouse JSON has its header value masked. Without `--auth`, a target that answers 401 prints `kz-see: <url> answered 401: it is locked; pass --auth user:pass or set KZ_SEE_AUTH.` on stderr (the run still completes and the PNGs then show the 401 page; the 401 itself does not change the exit code).
+For a preview that asks for HTTP Basic auth (the locked preview, any username). Prefer `KZ_SEE_AUTH` on shared machines: a `--auth` flag is visible to other users in the process list (`ps`). The flag wins over the env var; the split is at the FIRST colon, so the password may contain colons. Playwright gets `httpCredentials` restricted to the target's origin, so third-party requests never see them. Lighthouse drives its own Chrome and gets `extraHeaders: { Authorization: Basic ... }`; known limit: Lighthouse sends extra headers to every request of the page, third-party ones included (use it on pages with no third-party calls, or skip `--lighthouse`). The password is never printed or written: the report shows `auth: "<user>:***"`, and the saved Lighthouse JSON has its header value masked. Without `--auth`, a target that answers 401 prints `kz-see: <url> answered 401: it is locked; pass --auth user:pass or set KZ_SEE_AUTH.` on stderr (the run still completes and the PNGs then show the 401 page; a page that answers 400 or higher counts as a missing check, so the exit code is 3).
 
     KZ_SEE_AUTH=x:the-password node tools/kz-see/kz-see.mjs https://preview.<project>.pages.dev --out ./.kz-see-locked
     node tools/kz-see/kz-see.mjs https://preview.<project>.pages.dev --auth x:the-password --sizes 375x812
@@ -41,13 +41,13 @@ For a preview that asks for HTTP Basic auth (the locked preview, any username). 
 The full-page shot is taken with movement reduced (`prefers-reduced-motion`), so a part that moves while it scrolls into view, or holds the screen, comes out whole; the fold shot keeps the movement. Before the full-page shot kz-see scrolls the page top to bottom (max 60 viewport steps), waits up to 5 s for every rendered `<img>` to load (so `loading="lazy"` photos show), and restores the scroll. The fold shot is taken before that.
 Rendered images still at naturalWidth 0 are counted as `brokenImages` per combo (report.json, last column of report.md); this never changes the exit code.
 
-`--timeout` (ms) is the longest one wait in a page may take. `--limit` (seconds) is the longest the whole run may take: at the limit the report is written with what there is, and it names what is missing.
+`--timeout` (ms) is the longest wait for loading a page; a page that never rests can hold one picture for up to 30 s. `--limit` (seconds) is the longest the whole run may take: at the limit the report is written with what there is, and it names what is missing.
 
 Exit 0 = every check was run (findings are reported, not thrown); exit 3 = the run ended but checks are missing (the report says INCOMPLETE and lists them); exit 2 = wrong call or no browser.
 
 ## Inside a chat's sandbox
 
-The tool finds this out by itself: when the browser does not start the normal way, it runs it in one process, with a fresh browser for each picture and each axe scan (Lighthouse too). The report's Browser line says which way was used. In one process the browser is less protected, so it opens only pages on this computer (a built folder, `localhost`, `127.0.0.1`, `[::1]`). Do not write your own browser script; use this tool. `KZ_SEE_ONE_PROCESS=1` forces this way.
+The tool finds this out by itself: when the browser does not start the normal way, it runs it in one process, with a fresh browser for each picture and each axe scan (Lighthouse too). The report's Browser line says which way was used. In one process the browser is less protected, so it opens only addresses on this computer (a built folder, `localhost`, `127.0.0.1`, `[::1]`); a page there can still load things from elsewhere, or lead there. Do not write your own browser script; use this tool. `KZ_SEE_ONE_PROCESS=1` forces this way.
 
 ## Safety
 

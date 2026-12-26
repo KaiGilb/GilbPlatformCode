@@ -108,6 +108,8 @@ export async function captureCombo(browser, o) {
   try {
     const resp = await page.goto(url, { waitUntil: 'load', timeout })
     res.status = resp ? resp.status() : null
+    // pictures of an error page are kept, but the page asked for was not checked
+    if (res.status >= 400) res.error = `the page answered ${res.status}`
     await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {})
     await settle(page)
     if (actions.length) res.actions = await applyActions(page, actions)
@@ -182,7 +184,9 @@ export async function axeScan(browser, o) {
   const res = { route, scheme, width: w }
   const { context, page } = await newPage(browser, w, h, scheme, dsf, auth, timeout)
   try {
-    await page.goto(url, { waitUntil: 'load', timeout })
+    const resp = await page.goto(url, { waitUntil: 'load', timeout })
+    res.status = resp ? resp.status() : null
+    if (res.status >= 400) res.error = `the page answered ${res.status}`
     await settle(page)
     await page.addScriptTag({ path: AXE_PATH })
     const r = await page.evaluate(async () => {

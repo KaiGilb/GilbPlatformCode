@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { absoluteUrls, emptyFolder, finish, finishPage, fontPreloads } from '../scripts/finish.mjs'
@@ -144,5 +144,15 @@ describe('finishing step', () => {
     expect(emptyFolder(join(root, 'dist'))).toBe(false)
     expect(existsSync(join(root, 'dist/link'))).toBe(false)
     expect(existsSync(join(root, 'mine/keep.txt'))).toBe(true)
+  })
+
+  it('replaces a dist that is a link, and leaves the folder it points to alone', () => {
+    const root = site()
+    mkdirSync(join(root, 'mine'))
+    renameSync(join(root, 'dist'), join(root, 'mine/dist'))
+    symlinkSync(join(root, 'mine/dist'), join(root, 'dist'), 'junction')
+    finish({ root })
+    expect(lstatSync(join(root, 'dist')).isSymbolicLink()).toBe(false)
+    expect(existsSync(join(root, 'mine/dist/old.txt'))).toBe(true)
   })
 })

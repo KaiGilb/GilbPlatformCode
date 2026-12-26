@@ -1,5 +1,6 @@
+import { spawn } from 'node:child_process'
 import { createServer } from 'node:net'
-import { readdirSync, readFileSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import sharp from 'sharp'
@@ -12,7 +13,7 @@ import { checkPalette } from '../scripts/contrast-check.mjs'
 import { finishPage } from '../scripts/finish.mjs'
 import { fontFaces, fontsToPreload } from '../scripts/lib/fonts.mjs'
 import { madeYours, hashFile } from '../scripts/gates/made-yours.mjs'
-import { isHidden, middleRun, readArgs, startBrowser, summary } from '../scripts/lighthouse.mjs'
+import { browserKeeper, eachPage, isHidden, middleRun, readArgs, startBrowser, summary } from '../scripts/lighthouse.mjs'
 import { listPages } from '../scripts/lib/pages.mjs'
 import { freePort } from '../scripts/lib/port.mjs'
 import { buildPictures, widthsFor } from '../scripts/pictures/build.mjs'
@@ -265,6 +266,90 @@ describe('the browser for lighthouse', () => {
   it('is none when neither starts or is there', async () => {
     expect(await startBrowser({ chromePath, toolPath, launch: starting() })).toBeNull()
     expect(await startBrowser({ chromePath: undefined, toolPath: undefined, launch: starting() })).toBeNull()
+  })
+})
+
+describe('the browsers of one lighthouse run', () => {
+  /** A launch that starts only the browsers named; each gets a number of its own as its port. */
+  const starting = (...paths: string[]) => {
+    const kills: number[] = []
+    let port = 0
+    const launch = vi.fn(async (options: { chromePath: string }) => {
+      if (!paths.includes(options.chromePath)) throw new Error('does not start')
+      const mine = ++port
+      return { port: mine, kill: () => { kills.push(mine) } }
+    })
+    return { launch, kills }
+  }
+
+  it('gives each page a fresh one, closes it, and tries a failing Chrome once', async () => {
+    const { launch, kills } = starting('/tool')
+    const keeper = browserKeeper({ chromePath: '/chrome', toolPath: '/tool', launch })
+    await keeper.fresh()
+    const used: number[] = []
+    await eachPage(['/', '/a/', '/b/'], keeper, async () => { used.push(keeper.running!.chrome.port) })
+    expect(used).toEqual([1, 2, 3])
+    expect(kills).toEqual([1, 2, 3])
+    expect(launch.mock.calls.map(([options]) => options.chromePath)).toEqual(['/chrome', '/tool', '/tool', '/tool'])
+  })
+
+  const folders: string[] = []
+  afterAll(() => folders.forEach((f) => rmSync(f, { recursive: true, force: true })))
+
+  /** Waits until the test is true, 20 s at most. */
+  async function until(test: () => boolean) {
+    for (let i = 0; i < 400 && !test(); i++) await new Promise((r) => setTimeout(r, 50))
+    expect(test()).toBe(true)
+  }
+  const alive = (pid: number) => {
+    try { process.kill(pid, 0); return true } catch { return false }
+  }
+
+  it.skipIf(process.platform === 'win32')('says in one line what to do when no browser starts', async () => {
+    const root = scratch('lighthouse')
+    folders.push(root)
+    writeFiles(root, { 'chrome.sh': '#!/bin/sh\nexit 1\n' })
+    chmodSync(join(root, 'chrome.sh'), 0o755)
+    // No Chrome that starts, and no browser for tools/kz-see either.
+    const env = { ...process.env, CHROME_PATH: join(root, 'chrome.sh'), PLAYWRIGHT_BROWSERS_PATH: root }
+    const child = spawn(process.execPath, [join(SITE, 'scripts/lighthouse.mjs')], { cwd: root, env, stdio: ['ignore', 'pipe', 'ignore'] })
+    let out = ''
+    child.stdout.on('data', (data) => { out += data })
+    expect(await new Promise((resolve) => child.on('close', resolve))).toBe(1)
+    expect(out).toBe('Lighthouse not run: no browser starts here. Run "npm ci" in tools/kz-see once, then "node tools/kz-see/kz-see.mjs ./dist": it says what is missing.\n')
+  })
+
+  // A stand-in Chrome (it only says where it listens) and a preview server that never answers.
+  it.skipIf(process.platform === 'win32').each([['SIGINT', 130], ['SIGTERM', 143]] as const)('stopped by %s, leaves neither the browser nor the preview server', async (signal, code) => {
+    const root = scratch('lighthouse')
+    folders.push(root)
+    writeFiles(root, {
+      'chrome.mjs': `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
+const server = createServer().listen(0, '127.0.0.1', () => {
+  writeFileSync(${JSON.stringify(join(root, 'chrome.pid'))}, String(process.pid))
+  process.stderr.write('DevTools listening on ws://127.0.0.1:' + server.address().port + '/x\\n')
+})`,
+      'scripts/preview.mjs': `import { writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+const server = createServer(() => writeFileSync('asked', String(process.pid))).listen(0, () => console.log('http://localhost:' + server.address().port))`,
+      'dist/sitemap.xml': '<urlset><url><loc>https://x.test/</loc></url></urlset>',
+    })
+    chmodSync(join(root, 'chrome.mjs'), 0o755)
+    const child = spawn(process.execPath, [join(SITE, 'scripts/lighthouse.mjs')], { cwd: root, env: { ...process.env, CHROME_PATH: join(root, 'chrome.mjs') }, stdio: 'ignore' })
+    const ended = new Promise((resolve) => child.on('exit', resolve))
+    const pids: number[] = []
+    try {
+      await until(() => existsSync(join(root, 'asked')) && readFileSync(join(root, 'asked'), 'utf8') !== '')
+      pids.push(...['asked', 'chrome.pid'].map((f) => Number(readFileSync(join(root, f), 'utf8'))))
+      child.kill(signal)
+      expect(await ended).toBe(code)
+      await until(() => !pids.some(alive))
+    } finally {
+      // only what this test started
+      for (const pid of [child.pid!, ...pids]) if (alive(pid)) process.kill(pid, 'SIGKILL')
+    }
   })
 })
 
