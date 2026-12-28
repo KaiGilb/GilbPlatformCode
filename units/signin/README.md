@@ -102,6 +102,7 @@ const headers = await session.authHeaders("GET", url);   // Authorization + a fr
 - Concurrent callers share one mint. It re-mints inside a 60 s guard band. A token whose expiry cannot be read counts as lasting 5 minutes. `authHeaders(method, url, freshForMs)` re-mints first when the token would not last `freshForMs`.
 - `invalidate()` is the re-mint after a 401. It keeps the in-memory key and drops the stored access token. A renewal credential on that record stays, so a reload can renew. `invalidate(true)` is sign-out: a mint already on the wire is dropped, a kit-made key is replaced, and the slot becomes a signed-out marker. That marker holds no credential and no key. Only a later fresh sign-in replaces it. A host-passed key is never dropped and never stored.
 - Never cache `authHeaders`. Each proof is single-use.
+- `proofHeadersFor(method, url, accessToken)` (since 0.2.16) gives `{ Authorization: "DPoP <accessToken>", DPoP }` for a request made with ANOTHER token bound to this credential's key, for example a service token got by token exchange. The proof is signed with the held key and carries `ath` for that token. `proofWithoutToken(method, url)` gives one proof string with no `ath`, for a call that sends the sign-in token in its body, such as the token-exchange `POST {origin}/base/oauth/token`. Both build `htu` from the URL with query and fragment dropped, make a fresh proof every call, throw `NotSignedInError` when no sign-in is held (they never make a key for a signed-out credential), and never return the key.
 - `signInWithCode` then calls `loadReachableVaults(origin)`: `GET {origin}/lws/vaults`, one fresh proof, cookies omitted. A trailing slash on `origin` is removed. Modes narrow to read and write; an entry with no `vaultId` is dropped. `principal` and `vault` stay as they were. A list problem does not throw: the request was unreachable, not 2xx, not readable, `vaults` was not an array, `complete` was false, or the proof could not be built because the token runs out inside the 60 s guard. The vaults stay as they were when no list was read, and `session.vaultsProblem` is the sentence. The list is stored only on the token the read started with. A sign-out while the proof is built or while the request is on the wire throws `NotSignedInError` and stores nothing. A newer sign-in, or a plain `invalidate()`, stores nothing and does not throw.
 - After a code sign-in the session holds each reachable vault's `vaultId` and `modes`. For names, parents and the landing flag, call `listReachableVaults` (units/reachable-vaults).
 
@@ -357,6 +358,10 @@ The code step also renders `Change email` (`data-testid="sign-in-change-email"`,
 - Do not persist the DPoP key or the token to `localStorage`, and do not write a second copy beside the session credential's IndexedDB record. The credential stores the CryptoKey objects itself on a cookieless page. An app does not export the private key.
 - Do not treat a native bridge that sends no `Origin` header as proof that the platform admits your app. Admission is measured from a browser origin.
 - Do not call a platform host through a proxy that rewrites the host. The server compares `htu` with the host it received.
+
+## Changes in 0.2.16
+
+Patch release, additive. `SessionCredential` has two new methods that sign with the held sign-in key: `proofHeadersFor(method, url, accessToken)` and `proofWithoutToken(method, url)`. An app that trades its sign-in token for a token for an outside service needs both: a proof with no `ath` for the trade, and a proof with `ath` for each call made with the new token. Before, only `authHeaders` could sign, and only for the sign-in token itself. Nothing else changed.
 
 ## Changes in 0.2.15
 

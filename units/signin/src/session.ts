@@ -760,6 +760,44 @@ export class SessionCredential {
     return dpopHeaders(key, accessToken, method, url);
   }
 
+  /**
+   * The two headers for a request made with ANOTHER token that is bound to this credential's key,
+   * for example a service token got by token exchange. The proof is signed with the held sign-in
+   * key and carries `ath` for `accessToken`. It is fresh on every call; never cache it.
+   *
+   * Throws {@link NotSignedInError} when no sign-in is held, as `authHeaders` does. The key is
+   * never returned.
+   *
+   * @param method the HTTP method of the request
+   * @param url the absolute URL of the request; `htu` is derived from it, query and fragment dropped
+   * @param accessToken the other token being presented; it is not checked here
+   */
+  async proofHeadersFor(method: string, url: string, accessToken: string): Promise<{ Authorization: string; DPoP: string }> {
+    return dpopHeaders(await this.heldKey(), accessToken, method, url);
+  }
+
+  /**
+   * A proof signed with the held sign-in key for a request that presents no token in
+   * `Authorization`, with no `ath`: the token-exchange call, which sends the sign-in token in the
+   * body. Fresh on every call. Throws {@link NotSignedInError} when no sign-in is held. The key is
+   * never returned.
+   *
+   * @param method the HTTP method of the request
+   * @param url the absolute URL of the request; `htu` is derived from it, query and fragment dropped
+   */
+  async proofWithoutToken(method: string, url: string): Promise<string> {
+    return dpopProof(await this.heldKey(), method, url);
+  }
+
+  /** The sign-in key, only while a sign-in is held; never makes a key for a signed-out credential. */
+  private async heldKey(): Promise<DpopKey> {
+    const gen = this.generation;
+    await this.getMinted();
+    const key = await this.ensureKey();
+    if (gen !== this.generation) throw new NotSignedInError();
+    return key;
+  }
+
   /** The live session, minting if needed. */
   async getSession(): Promise<GilbSession> {
     return (await this.getMinted()).session;
