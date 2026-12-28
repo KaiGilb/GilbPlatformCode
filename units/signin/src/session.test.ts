@@ -736,3 +736,93 @@ test("the bridge mint follows the same page rule, and an override", async () => 
   await withPage("http://localhost:5317", () => new SessionCredential({ dpopMintUrl: MINT_URL, transport: forced.send, credentials: "include" }).getSession());
   assert.equal(forced.calls[0].req.credentials, "include");
 });
+
+// ── proofHeadersFor / proofWithoutToken: proofs for the exchange and for a service token ──
+// Spec: Dev.Guide.OutsideServices part 5 — the trade's proof has no ath; the call with the new token has ath;
+// both are signed with the key the sign-in token is bound to.
+
+/** A credential holding a sign-in token, with its key made by the kit. */
+async function signedInCredential() {
+  const cred = new SessionCredential();
+  cred.adopt("sign-in-token", { principal: "p", vault: null, vaults: [] }, Date.now() + 3_600_000);
+  // authHeaders makes the credential's key; its proof names the public jwk that every later proof must carry.
+  const first = await cred.authHeaders("GET", "https://x.example.test/");
+  return { cred, jwk: dec(first.DPoP.split(".")[0]).jwk };
+}
+
+async function verifies(proof: string, jwk: JsonWebKey): Promise<boolean> {
+  const [h, p, s] = proof.split(".");
+  const pub = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+  return crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, pub, Buffer.from(s, "base64url"), new TextEncoder().encode(`${h}.${p}`));
+}
+
+// Wrong reading: the proof for the other token is signed by a new key, or its ath is the sign-in token's.
+test("proofHeadersFor signs with the sign-in key and binds the OTHER token with ath", async () => {
+  const { cred, jwk } = await signedInCredential();
+  const h = await cred.proofHeadersFor("post", "https://worker.example.test/boards?x=1#f", "service-token");
+  assert.equal(h.Authorization, "DPoP service-token");
+  const claims = dec(h.DPoP.split(".")[1]);
+  assert.deepEqual(dec(h.DPoP.split(".")[0]).jwk, jwk);
+  assert.equal(await verifies(h.DPoP, jwk), true);
+  const sha = async (t: string) => Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(t))).toString("base64url");
+  assert.equal(claims.ath, await sha("service-token"));
+  assert.notEqual(claims.ath, await sha("sign-in-token"));
+  assert.equal(claims.htm, "POST");
+  assert.equal(claims.htu, "https://worker.example.test/boards");
+});
+
+// Wrong reading: the exchange proof carries the sign-in token's ath, which the platform may refuse.
+test("proofWithoutToken verifies with the sign-in key, has no ath, and names method and address without the query", async () => {
+  const { cred, jwk } = await signedInCredential();
+  const proof = await cred.proofWithoutToken("post", "https://id.example.test/base/oauth/token?a=b#c");
+  const claims = dec(proof.split(".")[1]);
+  assert.equal(await verifies(proof, jwk), true);
+  assert.equal("ath" in claims, false);
+  assert.equal(claims.htm, "POST");
+  assert.equal(claims.htu, "https://id.example.test/base/oauth/token");
+});
+
+// Wrong reading: one proof is reused for two calls (the platform refuses a second use).
+test("every proof from both methods has a fresh jti", async () => {
+  const { cred } = await signedInCredential();
+  const url = "https://worker.example.test/x";
+  const ids = [
+    dec((await cred.proofHeadersFor("GET", url, "t")).DPoP.split(".")[1]).jti,
+    dec((await cred.proofHeadersFor("GET", url, "t")).DPoP.split(".")[1]).jti,
+    dec((await cred.proofWithoutToken("GET", url)).split(".")[1]).jti,
+    dec((await cred.proofWithoutToken("GET", url)).split(".")[1]).jti,
+  ];
+  assert.equal(new Set(ids).size, 4);
+});
+
+// Wrong reading: a signed-out credential makes a key of its own and signs with it.
+test("both methods refuse when no sign-in is held (never signed in, or signed out)", async () => {
+  const cred = new SessionCredential();
+  await assert.rejects(cred.proofHeadersFor("GET", "https://worker.example.test/x", "t"), NotSignedInError);
+  await assert.rejects(cred.proofWithoutToken("GET", "https://worker.example.test/x"), NotSignedInError);
+  const out = await signedInCredential();
+  await out.cred.invalidate(true);
+  await assert.rejects(out.cred.proofHeadersFor("GET", "https://worker.example.test/x", "t"), NotSignedInError);
+  await assert.rejects(out.cred.proofWithoutToken("GET", "https://worker.example.test/x"), NotSignedInError);
+});
+
+// Wrong reading: the private key is handed back with the proof.
+test("neither method returns the private key", async () => {
+  const { cred } = await signedInCredential();
+  const h = await cred.proofHeadersFor("GET", "https://worker.example.test/x", "t");
+  const p = await cred.proofWithoutToken("GET", "https://worker.example.test/x");
+  assert.deepEqual(Object.keys(h).sort(), ["Authorization", "DPoP"]);
+  assert.equal(typeof p, "string");
+  assert.equal(dec(h.DPoP.split(".")[0]).jwk.d, undefined);
+  assert.equal(dec(p.split(".")[0]).jwk.d, undefined);
+});
+
+test("a host-passed signer key signs the proofs for the other token", async () => {
+  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+  const j = await crypto.subtle.exportKey("jwk", pair.publicKey);
+  const publicJwk = { kty: j.kty as string, crv: j.crv as string, x: j.x as string, y: j.y as string };
+  const key = { publicJwk, sign: async (i: Uint8Array) => new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, pair.privateKey, i)) };
+  const cred = new SessionCredential({ key });
+  cred.adopt("sign-in-token", { principal: "p", vault: null, vaults: [] }, Date.now() + 3_600_000);
+  assert.equal(await verifies(await cred.proofWithoutToken("POST", "https://id.example.test/base/oauth/token"), publicJwk), true);
+});
