@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "unit": "units/worker-http",
+  "package": "@kaigilb/gilbplatformcode-worker-http",
+  "version": "0.1.0",
+  "purpose": "The one error a server handler throws with its HTTP status, the JSON answers for it, and the reading of a request body's fields.",
+  "source": {
+    "repo": "surfboard-graphics (local, no GitHub remote)",
+    "commit": "a10bc4eac767678e3020245fbb9c805be1cce4d3",
+    "files": [
+      {
+        "path": "worker/src/http/index.ts",
+        "lines": [
+          1,
+          88
+        ],
+        "to": "src/index.ts"
+      },
+      {
+        "path": "worker/src/http/index.test.ts",
+        "lines": [
+          1,
+          27
+        ],
+        "to": "src/index.test.ts"
+      }
+    ]
+  },
+  "namedChanges": [],
+  "newFiles": [
+    "src/pins.test.ts"
+  ],
+  "host": [],
+  "library": {
+    "admitted": false
+  }
+}

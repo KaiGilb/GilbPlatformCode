@@ -1,0 +1,96 @@
+{
+  "schema": 1,
+  "unit": "units/service-auth",
+  "package": "@kaigilb/gilbplatformcode-service-auth",
+  "version": "0.1.0",
+  "purpose": "Says who is calling a server, by checking the platform's service token and its DPoP proof on each request.",
+  "source": {
+    "repo": "surfboard-graphics (local, no GitHub remote)",
+    "commit": "a10bc4eac767678e3020245fbb9c805be1cce4d3",
+    "files": [
+      {
+        "path": "worker/src/service-auth/index.ts",
+        "lines": [
+          1,
+          200
+        ],
+        "to": "src/index.ts"
+      },
+      {
+        "path": "worker/src/service-auth/index.test.ts",
+        "lines": [
+          1,
+          179
+        ],
+        "to": "src/index.test.ts"
+      },
+      {
+        "path": "worker/test/d1.ts",
+        "lines": [
+          10,
+          75
+        ],
+        "to": "test/support.ts"
+      },
+      {
+        "path": "worker/test/support.ts",
+        "lines": [
+          29,
+          37
+        ],
+        "to": "test/support.ts"
+      },
+      {
+        "path": "worker/test/auth.test.ts",
+        "lines": [
+          1,
+          210
+        ],
+        "to": "src/ported.test.ts"
+      }
+    ]
+  },
+  "namedChanges": [
+    "the import lines",
+    "`test/support.ts` is the app's in-memory D1 without the reading of its migration files, and `signJwt`",
+    "`src/ported.test.ts` is the cases of `worker/test/auth.test.ts` that call the check, rewritten with `example.test` addresses"
+  ],
+  "newFiles": [],
+  "host": [
+    {
+      "member": "serviceAddress",
+      "replaces": "worker/src/token.ts:37"
+    },
+    {
+      "member": "issuer",
+      "replaces": "worker/src/token.ts:37"
+    },
+    {
+      "member": "proofWindowS",
+      "replaces": "worker/src/token.ts:37"
+    },
+    {
+      "member": "keys",
+      "replaces": "worker/src/token.ts:38"
+    },
+    {
+      "member": "proofs",
+      "replaces": "worker/src/token.ts:38"
+    },
+    {
+      "member": "now",
+      "replaces": "worker/src/token.ts:38"
+    },
+    {
+      "member": "action",
+      "replaces": "worker/src/token.ts:38"
+    },
+    {
+      "member": "table",
+      "replaces": "worker/src/token.ts:17"
+    }
+  ],
+  "library": {
+    "admitted": false
+  }
+}

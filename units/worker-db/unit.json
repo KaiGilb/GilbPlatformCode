@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "unit": "units/worker-db",
+  "package": "@kaigilb/gilbplatformcode-worker-db",
+  "version": "0.1.0",
+  "purpose": "The small part of Cloudflare D1 a Worker uses, as an interface a test can back with real SQL, and the check for a unique-key failure.",
+  "source": {
+    "repo": "surfboard-graphics (local, no GitHub remote)",
+    "commit": "a10bc4eac767678e3020245fbb9c805be1cce4d3",
+    "files": [
+      {
+        "path": "worker/src/db/index.ts",
+        "lines": [
+          1,
+          33
+        ],
+        "to": "src/index.ts"
+      },
+      {
+        "path": "worker/src/db/index.test.ts",
+        "lines": [
+          1,
+          17
+        ],
+        "to": "src/index.test.ts"
+      }
+    ]
+  },
+  "namedChanges": [],
+  "newFiles": [
+    "src/pins.test.ts"
+  ],
+  "host": [],
+  "library": {
+    "admitted": false
+  }
+}

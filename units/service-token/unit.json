@@ -1,0 +1,88 @@
+{
+  "schema": 1,
+  "unit": "units/service-token",
+  "package": "@kaigilb/gilbplatformcode-service-token",
+  "version": "0.1.0",
+  "purpose": "Signs a signed-in person's calls to an outside service, with a token the platform trades for that one service.",
+  "source": {
+    "repo": "surfboard-graphics (local, no GitHub remote)",
+    "commit": "a10bc4eac767678e3020245fbb9c805be1cce4d3",
+    "files": [
+      {
+        "path": "app/src/service-token/index.ts",
+        "lines": [
+          1,
+          248
+        ],
+        "to": "src/index.ts"
+      },
+      {
+        "path": "app/src/service-token/index.test.ts",
+        "lines": [
+          1,
+          343
+        ],
+        "to": "src/index.test.ts"
+      },
+      {
+        "path": "app/test/writes.test.ts",
+        "lines": [
+          187,
+          328
+        ],
+        "to": "src/trade.test.ts"
+      }
+    ]
+  },
+  "namedChanges": [
+    "the import lines",
+    "two test sentences say \"service\" instead of naming the app's server",
+    "`src/trade.test.ts` leaves out the case of the 30 s boundary, which `index.test.ts` pins"
+  ],
+  "newFiles": [],
+  "host": [
+    {
+      "member": "source",
+      "replaces": "app/src/writes/live.ts:25"
+    },
+    {
+      "member": "serviceId",
+      "replaces": "app/src/writes/live.ts:25"
+    },
+    {
+      "member": "address",
+      "replaces": "app/src/writes/live.ts:25"
+    },
+    {
+      "member": "keys",
+      "replaces": "app/src/writes/live.ts:25"
+    },
+    {
+      "member": "idOrigin",
+      "replaces": "app/src/writes/signer.ts:29"
+    },
+    {
+      "member": "issuer",
+      "replaces": "app/src/writes/signer.ts:30"
+    },
+    {
+      "member": "sentences",
+      "replaces": "app/src/writes/signer.ts:31"
+    },
+    {
+      "member": "errors",
+      "replaces": "app/src/writes/signer.ts:32"
+    },
+    {
+      "member": "fetcher",
+      "replaces": "app/src/writes/signer.ts:28"
+    },
+    {
+      "member": "now",
+      "replaces": "app/src/writes/signer.ts:28"
+    }
+  ],
+  "library": {
+    "admitted": false
+  }
+}
