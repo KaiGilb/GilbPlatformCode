@@ -1,0 +1,132 @@
+{
+  "schema": 1,
+  "unit": "units/platform-jwt",
+  "package": "@kaigilb/gilbplatformcode-platform-jwt",
+  "version": "0.1.0",
+  "purpose": "Checks a JWT signed by the platform against the platform's own keys: ES256, typ, kid, signature, issuer and expiry.",
+  "source": {
+    "repo": "surfboard-graphics (local, no GitHub remote)",
+    "commit": "a10bc4eac767678e3020245fbb9c805be1cce4d3",
+    "files": [
+      {
+        "path": "shared/platform-jwt/index.ts",
+        "lines": [
+          1,
+          14
+        ],
+        "to": "src/index.ts"
+      },
+      {
+        "path": "shared/platform-jwt/encoding.ts",
+        "lines": [
+          1,
+          49
+        ],
+        "to": "src/encoding.ts"
+      },
+      {
+        "path": "shared/platform-jwt/error.ts",
+        "lines": [
+          1,
+          16
+        ],
+        "to": "src/error.ts"
+      },
+      {
+        "path": "shared/platform-jwt/keySet.ts",
+        "lines": [
+          1,
+          118
+        ],
+        "to": "src/keySet.ts"
+      },
+      {
+        "path": "shared/platform-jwt/parse.ts",
+        "lines": [
+          1,
+          60
+        ],
+        "to": "src/parse.ts"
+      },
+      {
+        "path": "shared/platform-jwt/signature.ts",
+        "lines": [
+          1,
+          40
+        ],
+        "to": "src/signature.ts"
+      },
+      {
+        "path": "shared/platform-jwt/verify.ts",
+        "lines": [
+          1,
+          43
+        ],
+        "to": "src/verify.ts"
+      },
+      {
+        "path": "shared/platform-jwt/index.test.ts",
+        "lines": [
+          1,
+          55
+        ],
+        "to": "src/index.test.ts"
+      },
+      {
+        "path": "shared/platform-jwt/checks.test.ts",
+        "lines": [
+          1,
+          234
+        ],
+        "to": "src/checks.test.ts"
+      },
+      {
+        "path": "worker/test/platformJwt.test.ts",
+        "lines": [
+          1,
+          48
+        ],
+        "to": "src/ported.test.ts"
+      }
+    ]
+  },
+  "namedChanges": [
+    "`src/ported.test.ts` is the part of `worker/test/platformJwt.test.ts` that calls the shared checks, rewritten with `example.test` addresses"
+  ],
+  "newFiles": [
+    "src/pins.test.ts"
+  ],
+  "host": [
+    {
+      "member": "address",
+      "replaces": "worker/src/token.ts:48"
+    },
+    {
+      "member": "fetcher",
+      "replaces": "worker/src/token.ts:48"
+    },
+    {
+      "member": "init",
+      "replaces": "worker/src/token.ts:48"
+    },
+    {
+      "member": "issuer",
+      "replaces": "worker/src/token.ts:37"
+    },
+    {
+      "member": "typ",
+      "replaces": "app/src/service-token/index.ts:113"
+    },
+    {
+      "member": "cache",
+      "replaces": "app/src/writes/live.ts:16"
+    },
+    {
+      "member": "now",
+      "replaces": "app/src/writes/live.ts:16"
+    }
+  ],
+  "library": {
+    "admitted": false
+  }
+}
