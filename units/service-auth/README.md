@@ -19,6 +19,7 @@ The server is your own outside service of the platform: a person's app trades it
 - Not a sign-in. It never sees a password or a code.
 - Not an authorisation of the person for a thing: it says who calls and that the token's scope holds the action. Whether this person may change this row is your check.
 - Not CORS, not a rate limit, not a router.
+- Not yet proven live: the tests use a fake platform. Try it against the live platform before you rely on it.
 
 ## How to take it
 

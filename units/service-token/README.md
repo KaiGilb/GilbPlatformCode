@@ -20,6 +20,7 @@ For each call it checks the address is under the service's, looks the service up
 - Not a fetch. It gives headers; you make the request.
 - Not the server's check. That is `service-auth`.
 - Not for calls to the platform's own vaults: those are signed with the sign-in token.
+- Not yet proven live: the tests use a fake platform. Try it against the live platform before you rely on it.
 
 ## How to take it
 
