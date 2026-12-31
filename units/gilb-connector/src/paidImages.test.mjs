@@ -5,11 +5,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { PassThrough } from "node:stream";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { dollars, startConnector } from "../connector/gilb-connector.mjs";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
@@ -111,11 +111,29 @@ async function platform(set = {}) {
     on: {},
     ...set,
   };
+  /** What the vault holds, as GilbPlatform's upload door files it: routes/files.ts (?fileType=) and files/file-store.ts. */
+  const stored = [];
   const vault = await listen(async (rec) => {
     const own = await p.on.upload?.(rec);
     if (own) return own;
-    return { status: 201, body: { entity: "https://files.example.test/base/e/0img", byteSize: rec.raw.length, created: true } };
+    const url = new URL(rec.url, "http://vault");
+    const mediaType = String(rec.headers["content-type"]).toLowerCase();
+    const name = url.searchParams.get("name") ?? "";
+    const asked = url.searchParams.get("fileType");
+    let type = "t:File";
+    if (asked !== null) {
+      const local = asked.trim().replace(/^t:/, "");
+      if (!mediaType.startsWith("image/") || !["ImageFile", "TypePicture"].includes(local)) return { status: 400, body: { error: "BadRequest" } };
+      type = `t:${local}`;
+    }
+    // Find-or-create on the file's facts (name, media type, bytes, folder, uploader); the type is not one of them.
+    const identity = JSON.stringify([name, mediaType, createHash("sha256").update(rec.raw).digest("hex"), url.searchParams.getAll("folder")]);
+    const had = stored.find((f) => f.identity === identity);
+    const file = had ?? { identity, name, type, entity: `https://files.example.test/base/e/0img${stored.length}` };
+    if (!had) stored.push(file);
+    return { status: had ? 200 : 201, body: { entity: file.entity, byteSize: rec.raw.length, created: !had } };
   });
+  p.stored = stored;
   p.base = `${vault.origin}/base`;
   const view = (use) => ({
     id: use.id,
@@ -683,6 +701,140 @@ describe("make_image", () => {
     const other = connect(ctx.p, ctx.home, scratch());
     await other.make();
     expect(ctx.p.started).toBe(4);
+  });
+});
+
+describe("what the vault holds", () => {
+  it("the image is stored as t:ImageFile, a .png and a .jpg alike", async () => {
+    const ctx = await setup();
+    await ctx.box.make();
+    ctx.p.result = JPG;
+    await ctx.box.make({ file: "images/two.jpg", words: "Another" });
+    expect(ctx.p.stored.map((f) => [f.name, f.type])).toEqual([
+      ["hero.png", "t:ImageFile"],
+      ["two.jpg", "t:ImageFile"],
+    ]);
+  });
+
+  it("gilbplatform_upload_file stays as it was: no fileType", async () => {
+    const ctx = await setup();
+    writeFileSync(join(ctx.cwd, "own.png"), PNG);
+    await ctx.box.tool("gilbplatform_upload_file", { path: "own.png" });
+    expect(ctx.p.vault.requests[0].url).not.toContain("fileType");
+    expect(ctx.p.stored[0].type).toBe("t:File");
+  });
+
+  it("an upload whose answer is lost and is sent again gives one file", async () => {
+    const ctx = await setup();
+    await ctx.box.make();
+    const [note] = notes(ctx.home);
+    const dir = join(ctx.home, "default", "paid-images");
+    const file = join(dir, readdirSync(dir).find((n) => n.endsWith(".json")));
+    delete note.address;
+    delete note.vault;
+    writeFileSync(file, JSON.stringify(note));
+    const res = await ctx.box.make();
+    expect(res.isError).toBe(false);
+    expect(ctx.p.vault.requests).toHaveLength(2);
+    expect(ctx.p.stored).toHaveLength(1);
+    expect(res.text).toContain(ctx.p.stored[0].entity);
+  });
+});
+
+describe("temporary files a killed call left", () => {
+  const hex = "0123456789abcdef";
+  const left = (ctx, pid, { ageMs = 0, part = `.gilb-image-${hex}.part` } = {}) => {
+    const dir = join(ctx.home, "default", "paid-images");
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(ctx.cwd, "old"), { recursive: true });
+    const path = join(ctx.cwd, "old", part);
+    writeFileSync(path, PNG);
+    const marker = join(dir, `${hex}.left`);
+    writeFileSync(marker, JSON.stringify({ pid, part: path }));
+    const then = new Date(Date.now() - ageMs);
+    utimesSync(marker, then, then);
+    return { path, marker };
+  };
+  const DEAD = 2 ** 22 + 12345;
+
+  it("killed while the image is written: the next call takes the part away", async () => {
+    const ctx = await setup();
+    // A real connector, stopped by SIGKILL between writing the temporary file and giving it its name.
+    const shim = join(scratch(), "kill-at-link.cjs");
+    writeFileSync(shim, 'const fs = require("node:fs"); fs.linkSync = () => process.kill(process.pid, "SIGKILL"); require("node:module").syncBuiltinESMExports();');
+    const child = spawn(process.execPath, ["--require", shim, CONNECTOR, "--origin", ctx.p.identity.origin, "--vault", ctx.p.base], { cwd: ctx.cwd, env: aiEnv(ctx.home), stdio: ["pipe", "pipe", "ignore"] });
+    children.push(child);
+    void rpcOver(child.stdin, child.stdout)("tools/call", { name: "make_image", arguments: ASK }).catch(() => undefined);
+    await new Promise((done) => child.on("close", done));
+    expect(readdirSync(join(ctx.cwd, "images")).filter((n) => n.endsWith(".part"))).toHaveLength(1);
+    const res = await connect(ctx.p, ctx.home, ctx.cwd).make();
+    expect(res.text).toContain("Made images/hero.png");
+    expect(readdirSync(join(ctx.cwd, "images"))).toEqual(["hero.png"]);
+    expect(readdirSync(join(ctx.home, "default", "paid-images")).filter((n) => !n.endsWith(".json"))).toEqual([]);
+  });
+
+  it("an old one is taken away, also while its maker's number is in use", async () => {
+    const ctx = await setup();
+    const { path, marker } = left(ctx, process.pid, { ageMs: 60_000 });
+    await ctx.box.make();
+    expect(existsSync(path)).toBe(false);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("one being written now stays", async () => {
+    const ctx = await setup();
+    const { path } = left(ctx, process.pid);
+    await ctx.box.make();
+    expect(existsSync(path)).toBe(true);
+  });
+
+  it("a file that is not surely ours stays: no note of it, or a note naming another file", async () => {
+    const ctx = await setup();
+    const { path } = left(ctx, DEAD, { part: "holiday.png" });
+    const lookalike = join(ctx.cwd, "old", ".gilb-image-ffffffffffffffff.part");
+    writeFileSync(lookalike, "theirs");
+    await ctx.box.make();
+    expect(existsSync(path)).toBe(true);
+    expect(existsSync(lookalike)).toBe(true);
+  });
+});
+
+describe("a note that is not right, and a use the platform does not know", () => {
+  const spoil = (home, change) => {
+    const dir = join(home, "default", "paid-images");
+    const file = join(dir, readdirSync(dir).find((n) => n.endsWith(".json")));
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), ...change }));
+  };
+
+  it.each([
+    ["useId", { useId: "../../x" }],
+    ["useId of another kind", { useId: 7 }],
+    ["service", { service: "../../x" }],
+    ["missing service form", { service: "" }],
+  ])("a note with a wrong %s is broken: nothing is asked", async (_name, change) => {
+    const ctx = await setup({ states: ["working"] });
+    await ctx.box.make();
+    spoil(ctx.home, change);
+    const before = ctx.p.identity.requests.filter((r) => r.url.startsWith("/base/paid") || r.url === "/base/x" || r.url === "/x").length;
+    const res = await ctx.box.make();
+    expect(res.text).toMatch(/cannot be read/);
+    expect(ctx.p.identity.requests.filter((r) => r.url.startsWith("/base/paid") || r.url === "/base/x" || r.url === "/x").length).toBe(before);
+  });
+
+  it.each([
+    ["when read", "read"],
+    ["when the bytes are fetched", "result"],
+  ])("no_use %s says the platform does not know the image, and not where it is", async (_name, door) => {
+    const ctx = await setup({ states: ["working"] });
+    await ctx.box.make();
+    ctx.p.states.push("ready");
+    ctx.p.on[door] = () => ({ status: 404, body: { error: "no_use", message: SECRET_TEXT } });
+    const res = await ctx.box.make();
+    expect(res.text).toContain("GilbPlatform does not know this image for you now");
+    expect(res.text).not.toMatch(/saved|own vault|Image 2026/);
+    expect(res.text).not.toContain(SECRET_TEXT);
+    expect(ctx.p.started).toBe(1);
+    expect(ctx.p.useBodies()).toHaveLength(1);
   });
 });
 
