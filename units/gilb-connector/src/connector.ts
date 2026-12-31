@@ -5110,7 +5110,10 @@ const IMAGE_WORDS_MAX = 2000;
 /** A price may be this much above the one the person said yes to: one cent. */
 const IMAGE_PRICE_SLACK_MICROS = 10_000;
 const IMAGE_LOCK_STALE_MS = 30_000;
+const IMAGE_SERVICE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const IMAGE_USE_ID = /^[0-9a-f-]{36}$/i;
 
+const IMAGE_UNKNOWN = "GilbPlatform does not know this image for you now, so it is not written. Nothing new was charged.";
 const IMAGE_CANT = "Images can't be made just now. Nothing new was charged.";
 const IMAGE_NO_ANSWER = "GilbPlatform did not answer just now. Call again with exactly the same input: an image already asked for is not charged twice.";
 const IMAGE_AGAIN = "Call make_image again with exactly the same words, shape, file and agreed_price_usd: it charges nothing new.";
@@ -5222,7 +5225,7 @@ const creditLink = (): string => `https://${PLATFORM_APEX}/app/?credit=add`;
 
 function parseImageUse(v: unknown): ImageUse | null {
   const u = fields(v);
-  if (typeof u.id !== "string" || !/^[0-9a-f-]{36}$/i.test(u.id)) return null;
+  if (typeof u.id !== "string" || !IMAGE_USE_ID.test(u.id)) return null;
   if (u.state !== "working" && u.state !== "ready" && u.state !== "failed") return null;
   if (!isMicros(u.price_micros) || typeof u.created_at !== "string" || !Number.isFinite(Date.parse(u.created_at))) return null;
   return { id: u.id, state: u.state, saved: u.saved === true, priceMicros: u.price_micros, chargedMicros: isMicros(u.charged_micros) ? u.charged_micros : null, createdAt: u.created_at };
@@ -5277,7 +5280,7 @@ interface MineAnswer {
 function parseMine(answer: PaidAnswer): MineAnswer | null {
   const body = fields(answer.body);
   if (answer.status !== 200 || !Array.isArray(body.services) || !Array.isArray(body.uses) || !isMicros(body.balance_micros)) return null;
-  const found = body.services.map(fields).find((s) => s.unit === "image" && typeof s.id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(s.id));
+  const found = body.services.map(fields).find((s) => s.unit === "image" && typeof s.id === "string" && IMAGE_SERVICE_ID.test(s.id));
   return {
     service: found ? { id: found.id as string, aboutMicros: isMicros(found.about_price_micros) ? found.about_price_micros : null } : null,
     balanceMicros: body.balance_micros,
@@ -5339,13 +5342,51 @@ function pickImageFile(raw: string, folder: string): ImageFile {
   return { ok: true, path: join(real, rel), rel: segments.join("/"), name, ext };
 }
 
+const imagePartName = (hex: string): string => `.gilb-image-${hex}.part`;
+
+/** Runs `use` with a temporary file name in `dir`. Which file it is stands in the notes' folder until it is gone. */
+function withImagePart<T>(stateDir: string, dir: string, use: (part: string) => T): T {
+  const hex = randomBytes(8).toString("hex");
+  const part = join(dir, imagePartName(hex));
+  const marker = join(stateDir, `${hex}.left`);
+  writeFileSync(marker, JSON.stringify({ pid: process.pid, part }), { mode: 0o600, flag: "wx" });
+  try {
+    return use(part);
+  } finally {
+    rmSync(part, { force: true });
+    rmSync(marker, { force: true });
+  }
+}
+
+/** Takes away the temporary files a killed call left: only a file noted here, under the name that note was made for. */
+function sweepImageParts(stateDir: string): void {
+  let names: string[];
+  try {
+    names = readdirSync(stateDir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const hex = /^([0-9a-f]{16})\.left$/.exec(name)?.[1];
+    if (!hex) continue;
+    const marker = join(stateDir, name);
+    try {
+      const { pid, part } = fields(JSON.parse(readFileSync(marker, "utf8")));
+      const live = typeof pid === "number" && pid > 0 && processAlive(pid);
+      if (live && Date.now() - statSync(marker).mtimeMs <= IMAGE_LOCK_STALE_MS) continue;
+      if (typeof part === "string" && basename(part) === imagePartName(hex) && existsSync(part) && lstatSync(part).isFile()) unlinkSync(part);
+      rmSync(marker, { force: true });
+    } catch {
+      // Left for a later call.
+    }
+  }
+}
+
 /** Makes the folders and tries a write there, before any credit is used. */
-function prepareImageFolder(path: string): boolean {
-  const probe = join(dirname(path), `.gilb-image-${randomBytes(8).toString("hex")}.part`);
+function prepareImageFolder(path: string, stateDir: string): boolean {
   try {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(probe, "", { flag: "wx" });
-    unlinkSync(probe);
+    withImagePart(stateDir, dirname(path), (probe) => writeFileSync(probe, "", { flag: "wx" }));
     return true;
   } catch {
     return false;
@@ -5353,9 +5394,8 @@ function prepareImageFolder(path: string): boolean {
 }
 
 /** Whole or not at all, and never over another file. */
-function writeNewFile(path: string, bytes: Buffer): void {
-  const part = join(dirname(path), `.gilb-image-${randomBytes(8).toString("hex")}.part`);
-  try {
+function writeNewFile(path: string, bytes: Buffer, stateDir: string): void {
+  withImagePart(stateDir, dirname(path), (part) => {
     writeFileSync(part, bytes, { flag: "wx" });
     try {
       linkSync(part, path);
@@ -5364,9 +5404,7 @@ function writeNewFile(path: string, bytes: Buffer): void {
       // A disk without hard links: an exclusive copy.
       copyFileSync(part, path, constants.COPYFILE_EXCL);
     }
-  } finally {
-    rmSync(part, { force: true });
-  }
+  });
 }
 
 /** The sha256 of the file that is there, "other" for something that cannot be ours, or null for nothing there. */
@@ -5389,7 +5427,9 @@ function readImageRecord(file: string): ImageRecord | "broken" | null {
   }
   try {
     const row = JSON.parse(text) as ImageRecord;
-    return typeof row.requestId === "string" && typeof row.service === "string" && isMicros(row.priceMicros) ? row : "broken";
+    // The service and the use go into a path or a request: another form is not a note of ours.
+    const right = typeof row.requestId === "string" && typeof row.service === "string" && IMAGE_SERVICE_ID.test(row.service) && isMicros(row.priceMicros);
+    return right && (row.useId === undefined || (typeof row.useId === "string" && IMAGE_USE_ID.test(row.useId))) ? row : "broken";
   } catch {
     return "broken";
   }
@@ -5496,7 +5536,6 @@ async function makeImage(host: ImageHost, args: unknown): Promise<ToolResult> {
   const vault = await host.vaultRow(target.base);
   if (!vault) return refuse("The vaults this AI can reach could not be read, so nothing was made or charged. Try again.");
   if (!vault.write) return refuse(`This AI may not write to ${target.base}. The person grants it Write on that vault in GilbApp, or picks another vault. Nothing new was charged.`);
-  if (!prepareImageFolder(file.path)) return refuse("No file can be written there. Nothing new was charged.");
   const noNote = "The connector cannot keep its note of this image, so nothing was made or charged.";
   if (host.stateDir === "") return refuse(noNote);
   try {
@@ -5504,6 +5543,8 @@ async function makeImage(host: ImageHost, args: unknown): Promise<ToolResult> {
   } catch {
     return refuse(noNote);
   }
+  sweepImageParts(host.stateDir);
+  if (!prepareImageFolder(file.path, host.stateDir)) return refuse("No file can be written there. Nothing new was charged.");
   const folderKey = sha256Hex(realpathSync(host.folder));
   // The name without its ending: a picture that turns out to be a JPEG is the same request under .jpg.
   const stem = file.rel.slice(0, -file.ext.length - 1);
@@ -5650,7 +5691,7 @@ async function fetchImage(host: ImageHost, ask: ImageAsk, earlier: ImageRecord |
       await imageSleep(host.pollMs, host.signal);
     }
     const answer = await patiently(host, ask.deadline, () => host.call("GET", path));
-    if (answer.status === 404 && fields(answer.body).error === "no_use") return elsewhere(kept);
+    if (answer.status === 404 && fields(answer.body).error === "no_use") return stop(IMAGE_UNKNOWN);
     if (answer.status !== 200) return stop(await paidRefusal(host, answer));
     use = parseImageUse(fields(answer.body).use);
     if (!use) return stop(IMAGE_NO_ANSWER);
@@ -5662,7 +5703,8 @@ async function fetchImage(host: ImageHost, ask: ImageAsk, earlier: ImageRecord |
   if (use.saved) return elsewhere(kept);
   const got = await patiently(host, ask.deadline, () => host.call("GET", `${path}/result`, undefined, true));
   const code = fields(got.body).error;
-  if (got.status === 410 || (got.status === 404 && code === "no_use")) return elsewhere(kept);
+  if (got.status === 404 && code === "no_use") return stop(IMAGE_UNKNOWN);
+  if (got.status === 410) return elsewhere(kept);
   if (code === "try_again") return stop(`The image is made but not ready to fetch. ${IMAGE_AGAIN}`, false);
   if (got.status !== 200 || !got.bytes) return stop(await paidRefusal(host, got));
   const type = got.bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
@@ -5679,7 +5721,7 @@ async function fetchImage(host: ImageHost, ask: ImageAsk, earlier: ImageRecord |
   const written: ImageRecord = { ...kept, sha256: sha256Hex(got.bytes) };
   saveImageRecord(ask.recordFile, written);
   try {
-    writeNewFile(again.path, got.bytes);
+    writeNewFile(again.path, got.bytes, host.stateDir);
   } catch {
     return stop(`The image could not be written to ${ask.file.rel}. ${IMAGE_AGAIN}`);
   }
@@ -7161,9 +7203,11 @@ export function startConnector(opts: StartOptions): ConnectorSession {
   }
 
   /** One send, and one more only when the door says the session is gone (401, nothing stored). A repeat of anything else could store two files. */
-  async function putFile(door: { base: string; origin: string }, storedName: string, folder: string, mime: string, bytes: Buffer, signal: AbortSignal): Promise<{ status: number; body: unknown }> {
+  async function putFile(door: { base: string; origin: string }, storedName: string, folder: string, mime: string, bytes: Buffer, signal: AbortSignal, fileType?: "ImageFile"): Promise<{ status: number; body: unknown }> {
     const query = new URLSearchParams([["name", storedName]]);
     if (folder !== "") query.append("folder", folder);
+    // Without it the platform files a picture as a plain t:File.
+    if (fileType !== undefined) query.append("fileType", fileType);
     const url = `${door.origin}/lws/vault/${encodeURIComponent(door.base)}/files?${query.toString()}`;
     const send = async (): Promise<{ status: number; body: unknown }> => {
       const cred = await credential();
@@ -7264,7 +7308,7 @@ export function startConnector(opts: StartOptions): ConnectorSession {
         const timer = setTimeout(end, IMAGE_UPLOAD_MS);
         signal.addEventListener("abort", end, { once: true });
         try {
-          return await putFile(target, name, "", mime, bytes, limit.signal);
+          return await putFile(target, name, "", mime, bytes, limit.signal, "ImageFile");
         } finally {
           clearTimeout(timer);
           signal.removeEventListener("abort", end);
