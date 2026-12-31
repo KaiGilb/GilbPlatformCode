@@ -206,6 +206,22 @@ What the connector cannot know: it cannot see how your own session was started. 
 - A hand-off cannot hand off again.
 - By default a hand-off can use your local Claude Code tools only as far as your own settings allow (see above).
 
+## Images on your GilbApp credit
+
+Connector 0.7.0: two tools, only when the connector is signed in as an AI (never with `--as me`). You first let this AI use your credit at https://gilb.com/app/?credit=add.
+
+- `credit_left` tells the balance, about what one image costs and the images on their way. It spends nothing.
+- `make_image` takes `words`, `file` (a new `.png` or `.jpg` in the project folder), `agreed_price_usd` (the price for each image you said yes to), and optionally `shape` (`wide`, `tall`, `square`) and `vault` (needed when more than one vault is selected). It writes the file, saves a copy in the selected vault, tells GilbApp it is saved, and answers with what it cost and what is left.
+
+The AI is told to ask you once for each product before the first image. The platform never sees that yes: it enforces the switch, the balance and the price, not the question.
+
+- Before any credit is used: the file name is checked (inside the folder, not hidden, not like a key, no link on the way, nothing there yet), a vault you chose is selected, and the AI may write there.
+- A price more than one cent above `agreed_price_usd` makes nothing.
+- A request id is kept in `~/.gilb-connector/<profile>/paid-images/` before the platform is asked. It is bound to the platform, the AI, you, the folder, the file name without its ending, the words and the shape. The same call after a stop, a lost answer or a restart gives the same image and charges nothing new. The words are not kept.
+- One call waits about 40 seconds for the image. Not ready: the same call again fetches it. With a slow network the whole call can take longer; a host that cuts it off loses nothing.
+- GilbApp saves an image itself after 15 minutes. After that the connector only says where it is.
+- A hand-off has both tools and writes in your session's folder.
+
 ## Publish an app
 
 The connector is installed, and this AI has signed in once. Then:
