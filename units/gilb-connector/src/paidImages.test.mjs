@@ -365,7 +365,7 @@ describe("make_image", () => {
     const first = await ctx.box.make();
     expect(first.isError).toBe(false);
     expect(first.text).toMatch(/on its way/);
-    expect(first.text).toMatch(/charges nothing new/);
+    expect(first.text).toMatch(/never charged twice/);
     expect(existsSync(ctx.file)).toBe(false);
     ctx.p.states.push("ready");
     const second = await ctx.box.make();
@@ -635,11 +635,12 @@ describe("make_image", () => {
     expect(ctx.p.started).toBe(1);
   });
 
-  it("no longer kept (410): the same words, and no new charge", async () => {
+  it("no longer kept (410): already saved or gone, and no claim that GilbApp saves it", async () => {
     const ctx = await setup();
     ctx.p.on.result = () => ({ status: 410, body: { error: "gone", message: SECRET_TEXT } });
     const res = await ctx.box.make();
-    expect(res.text).toContain("GilbApp saves it in the person's own vault");
+    expect(res.text).toContain("This image is already saved or no longer kept");
+    expect(res.text).not.toMatch(/GilbApp|own vault/);
     expect(res.text).not.toContain(SECRET_TEXT);
   });
 
@@ -835,6 +836,126 @@ describe("a note that is not right, and a use the platform does not know", () =>
     expect(res.text).not.toContain(SECRET_TEXT);
     expect(ctx.p.started).toBe(1);
     expect(ctx.p.useBodies()).toHaveLength(1);
+  });
+});
+
+const NOTHING = /[Nn]othing( new)? was (made or )?(spent|charged)/;
+const STARTED = /is charged if it is made/;
+
+describe("words about the charge", () => {
+  const doors = [
+    ["403 not allowed", { status: 403, body: { error: "ai_not_allowed" } }, /has ended this AI's permission/],
+    ["404", { status: 404, body: { error: "Not Found" } }, /can't be made just now/],
+    ["410", { status: 410, body: { error: "gone" } }, /already saved or no longer kept/],
+    ["500", { status: 500, body: { error: "InternalServerError" } }, /did not answer/],
+  ];
+  const cases = doors.flatMap(([name, reply, words]) => ["read", "result"].flatMap((door) => ["this", "an earlier"].map((when) => [name, door, when, reply, words])));
+
+  it.each(cases)("%s on the %s door, after a start in %s call: started, never 'nothing charged'", async (_name, door, when, reply, words) => {
+    const ctx = await setup({ states: door === "read" || when === "an earlier" ? ["working"] : ["ready"] });
+    if (when === "an earlier") await ctx.box.make();
+    if (door === "result") ctx.p.states.push("ready");
+    ctx.p.on[door] = () => reply;
+    const res = await ctx.box.make();
+    expect(res.text).toMatch(words);
+    expect(res.text).toMatch(STARTED);
+    expect(res.text).not.toMatch(NOTHING);
+    expect(ctx.p.started).toBe(1);
+  });
+
+  it("permission ended while waiting: the whole sentence", async () => {
+    const ctx = await setup({ states: ["working"] });
+    ctx.p.on.read = () => ({ status: 403, body: { error: "ai_not_allowed" } });
+    const res = await ctx.box.make();
+    expect(res.text).toContain("The person has ended this AI's permission to use their GilbApp credit. The image was started and is charged if it is made. GilbApp saves it in the person's own vault.");
+  });
+
+  it("a lost answer to the start: may have been started; then refused in a later call: still not 'nothing'", async () => {
+    const ctx = await setup();
+    ctx.p.on.use = () => ({ status: 502, body: {} });
+    const first = await ctx.box.make();
+    expect(first.text).toMatch(STARTED);
+    expect(first.text).not.toMatch(NOTHING);
+    ctx.p.on.use = () => ({ status: 403, body: { error: "ai_not_allowed" } });
+    const second = await ctx.box.make();
+    expect(second.text).toMatch(STARTED);
+    expect(second.text).not.toMatch(NOTHING);
+  });
+
+  it("a lost answer, then too little credit in the same call: the note and the request id stay", async () => {
+    const ctx = await setup();
+    const replies = [{ status: 502, body: {} }, { status: 402, body: { error: "too_little" } }];
+    ctx.p.on.use = () => replies.shift();
+    const res = await ctx.box.make();
+    expect(res.text).toMatch(STARTED);
+    expect(res.text).not.toMatch(NOTHING);
+    expect(notes(ctx.home)).toHaveLength(1);
+  });
+
+  it("a plain refusal of the start says nothing was charged, also in the next call", async () => {
+    const ctx = await setup();
+    ctx.p.on.use = () => ({ status: 429, body: { error: "too_many_running" } });
+    expect((await ctx.box.make()).text).toMatch(NOTHING);
+    ctx.p.allowed = false;
+    ctx.p.on.use = undefined;
+    const res = await ctx.box.make();
+    expect(res.text).toMatch(NOTHING);
+    expect(res.text).not.toMatch(STARTED);
+  });
+
+  it("every other answer after a start says it too: on its way, a failed upload, a file in the way", async () => {
+    const ctx = await setup({ states: ["working"] });
+    expect((await ctx.box.make()).text).toMatch(STARTED);
+    ctx.p.states.push("ready");
+    ctx.p.on.upload = () => ({ status: 500, body: {} });
+    expect((await ctx.box.make()).text).toMatch(STARTED);
+    writeFileSync(ctx.file, "other");
+    const res = await ctx.box.make();
+    expect(res.text).toMatch(STARTED);
+    expect(res.text).not.toMatch(NOTHING);
+  });
+
+  it("not allowed at saved: no advice to call again", async () => {
+    const ctx = await setup();
+    ctx.p.on.saved = () => ({ status: 403, body: { error: "ai_not_allowed" } });
+    const res = await ctx.box.make();
+    expect(res.text).toContain("could not be told that it is saved, because the person has ended this AI's permission");
+    expect(res.text).not.toMatch(/again/i);
+  });
+
+  /** A real connector whose disk or folder misbehaves, by a few lines run before it starts. */
+  const shimmed = async (ctx, code) => {
+    const shim = join(scratch(), "shim.cjs");
+    writeFileSync(shim, `const fs = require("node:fs"); ${code}; require("node:module").syncBuiltinESMExports();`);
+    const child = spawn(process.execPath, ["--require", shim, CONNECTOR, "--origin", ctx.p.identity.origin, "--vault", ctx.p.base], { cwd: ctx.cwd, env: aiEnv(ctx.home), stdio: ["pipe", "pipe", "ignore"] });
+    children.push(child);
+    const res = await rpcOver(child.stdin, child.stdout)("tools/call", { name: "make_image", arguments: ASK });
+    return res.result.content[0].text;
+  };
+  // The note is written by renaming: before the start, again as "asked", and after the start.
+  const diskFullFrom = (n) => `let c = 0; const r = fs.renameSync; fs.renameSync = (a, b) => { if (String(b).endsWith(".json") && ++c >= ${n}) throw Object.assign(new Error("ENOSPC: no space left on device, rename '/secret/path'"), { code: "ENOSPC" }); return r(a, b); }`;
+
+  it.each([
+    ["before the start", 1, NOTHING],
+    ["after the start", 3, STARTED],
+  ])("a full disk %s is told in the connector's words", async (_name, n, words) => {
+    const ctx = await setup();
+    const text = await shimmed(ctx, diskFullFrom(n));
+    expect(text).toContain("disk refused (ENOSPC)");
+    expect(text).toMatch(words);
+    expect(text).not.toMatch(/no space left|secret\/path|rename/);
+  });
+
+  it.each([
+    ["another file", 'fs.writeFileSync(b, "theirs")'],
+    ["a link", "fs.symlinkSync(process.env.HOME + \"/outside.png\", b)"],
+  ])("%s put in the image's place is not uploaded", async (_name, put) => {
+    const ctx = await setup();
+    writeFileSync(join(ctx.home, "outside.png"), PNG);
+    const text = await shimmed(ctx, `const l = fs.linkSync; fs.linkSync = (a, b) => { l(a, b); fs.rmSync(b); ${put}; }`);
+    expect(text).toContain("is not the picture that was made any more");
+    expect(text).toMatch(STARTED);
+    expect(ctx.p.vault.requests).toHaveLength(0);
   });
 });
 
