@@ -4854,10 +4854,10 @@ const IMAGE_PRICE_SLACK_MICROS = 10_000;
 const IMAGE_LOCK_STALE_MS = 30_000;
 const IMAGE_SERVICE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const IMAGE_USE_ID = /^[0-9a-f-]{36}$/i;
-const IMAGE_UNKNOWN = "GilbPlatform does not know this image for you now, so it is not written. Nothing new was charged.";
-const IMAGE_CANT = "Images can't be made just now. Nothing new was charged.";
-const IMAGE_NO_ANSWER = "GilbPlatform did not answer just now. Call again with exactly the same input: an image already asked for is not charged twice.";
-const IMAGE_AGAIN = "Call make_image again with exactly the same words, shape, file and agreed_price_usd: it charges nothing new.";
+const IMAGE_UNKNOWN = "GilbPlatform does not know this image for you now, so it is not written.";
+const IMAGE_CANT = "Images can't be made just now.";
+const IMAGE_NO_ANSWER = "GilbPlatform did not answer just now. Call again with exactly the same input: the same image is never charged twice.";
+const IMAGE_AGAIN = "Call make_image again with exactly the same words, shape, file and agreed_price_usd: the same image is never charged twice.";
 const CREDIT_LEFT = {
     name: "credit_left",
     description: "Tell the person's GilbApp credit: the balance, about what one image costs, and the images on their way. Spends nothing. Read it before you ask the person whether you may use the credit.",
@@ -4881,6 +4881,18 @@ const makeImageTool = (hop) => ({
         additionalProperties: false,
     },
 });
+function chargeWords(c) {
+    if (c.taken)
+        return "The image was started and is charged if it is made.";
+    if (c.lost)
+        return "The image was asked for and may have been started; it is charged if it is made.";
+    if (c.earlier === "taken")
+        return "The image already started is charged if it is made.";
+    if (c.earlier === "maybe")
+        return "An earlier call may have started this image; it is charged if it is made.";
+    return "Nothing new was charged.";
+}
+const mayBeCharged = (c) => c.taken || c.lost || c.earlier !== null;
 const fields = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
 const isMicros = (v) => typeof v === "number" && Number.isSafeInteger(v);
 const sha256Hex = (data) => createHash("sha256").update(data).digest("hex");
@@ -4926,11 +4938,11 @@ async function patiently(host, deadline, send) {
         await imageSleep(wait, host.signal);
     }
 }
-/** The sentence for a refusal of a paid door. */
+/** The sentence for a refusal of a paid door, with no word about the charge. */
 async function paidRefusal(host, answer) {
     const code = fields(answer.body).error;
     if (answer.status === 403 && code === "ai_not_allowed") {
-        return `The person has not allowed this AI to use their GilbApp credit. This AI's own vault: ${await host.ownVault()}. They can allow it, and add credit, at ${creditLink()} . Nothing new was charged.`;
+        return `The person has not allowed this AI to use their GilbApp credit. This AI's own vault: ${await host.ownVault()}. They can allow it, and add credit, at ${creditLink()} .`;
     }
     if (answer.status === 404)
         return IMAGE_CANT;
@@ -4943,8 +4955,8 @@ async function paidRefusal(host, answer) {
     if (answer.status === 0 || answer.status >= 500)
         return IMAGE_NO_ANSWER;
     if (code === "bad_input")
-        return "GilbPlatform did not take these words or this shape. Nothing new was charged.";
-    return `GilbPlatform refused this (${answer.status}). Nothing new was charged.`;
+        return "GilbPlatform did not take these words or this shape.";
+    return `GilbPlatform refused this (${answer.status}).`;
 }
 function parseMine(answer) {
     const body = fields(answer.body);
@@ -4959,11 +4971,12 @@ function parseMine(answer) {
 }
 async function creditLeft(host) {
     const answer = await patiently(host, Date.now() + host.waitMs, () => host.call("GET", "/base/paid/mine"));
+    // Nothing here ever asks for a use.
     if (answer.status !== 200)
-        return toolResult(await paidRefusal(host, answer), true);
+        return toolResult(`${await paidRefusal(host, answer)} Nothing was spent.`, true);
     const mine = parseMine(answer);
     if (!mine)
-        return toolResult(IMAGE_CANT, true);
+        return toolResult(`${IMAGE_CANT} Nothing was spent.`, true);
     const price = !mine.service
         ? "Images can't be made just now."
         : mine.service.aboutMicros === null
@@ -4975,7 +4988,7 @@ async function creditLeft(host) {
 const BAD_IMAGE_SEGMENT = /[\u0000-\u001f<>:"|?*]|[. ]$|^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i;
 /** Where the image goes: a .png or .jpg below the project folder, no hidden or key-like name, no link on the way. */
 function pickImageFile(raw, folder) {
-    const no = (error) => ({ ok: false, error: `${error} Nothing new was charged.` });
+    const no = (error) => ({ ok: false, error });
     if (raw === "" || raw.includes("\0"))
         return no("Give the file for the image, for example images/hero.png.");
     const text = process.platform === "win32" ? raw : raw.replace(/\\/g, "/");
@@ -5097,6 +5110,27 @@ function imageFileHash(path) {
         return err.code === "ENOENT" ? null : "other";
     }
 }
+/** The file's bytes, read once, only when they are the picture the note's hash names and the file is no link. */
+function readNotedImage(path, sha256) {
+    try {
+        if (lstatSync(path).isSymbolicLink())
+            return null;
+        const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+        try {
+            const st = fstatSync(fd);
+            if (!st.isFile() || st.size > UPLOAD_MAX_BYTES)
+                return null;
+            const bytes = readFileSync(fd);
+            return sha256Hex(bytes) === sha256 ? bytes : null;
+        }
+        finally {
+            closeSync(fd);
+        }
+    }
+    catch {
+        return null;
+    }
+}
 /** null: no note. "broken": a note that cannot be read, so nothing may be asked anew. */
 function readImageRecord(file) {
     let text;
@@ -5190,19 +5224,41 @@ async function lockImage(file, deadline, host) {
         }
     };
 }
+/** The one way out of make_image: whatever happens inside, the sentence about the charge is put on here. */
 async function makeImage(host, args) {
+    const charge = { taken: false, lost: false, earlier: null };
+    let said;
+    try {
+        said = await askedImage(host, args, charge);
+    }
+    catch (err) {
+        if (host.signal.aborted || (err instanceof Error && err.name === "AbortError"))
+            throw err;
+        // Never the error's own text.
+        const code = err?.code;
+        const what = err instanceof NotConnected
+            ? AI_SIGN_IN_FAILED
+            : typeof code === "string" && /^E[A-Z]+$/.test(code)
+                ? `This computer's disk refused (${code}): make room, or check the rights of the folder.`
+                : "Something went wrong in the connector.";
+        said = { text: `${what} ${IMAGE_AGAIN}`, isError: true };
+    }
+    const text = said.done ? said.text : [said.text, chargeWords(charge), said.after].filter(Boolean).join(" ");
+    return toolResult(text, said.isError);
+}
+async function askedImage(host, args, charge) {
     const deadline = Date.now() + host.waitMs;
-    const refuse = (text) => toolResult(text, true);
+    const refuse = (text) => ({ text, isError: true });
     const row = fields(args);
     const words = typeof row.words === "string" ? row.words.trim() : "";
     if (words === "" || words.length > IMAGE_WORDS_MAX || words.includes("\0"))
-        return refuse(`Write what the image shows, in at most ${IMAGE_WORDS_MAX} characters. Nothing was spent.`);
+        return refuse(`Write what the image shows, in at most ${IMAGE_WORDS_MAX} characters.`);
     const shape = row.shape === undefined || row.shape === null ? "" : row.shape;
     if (typeof shape !== "string" || (shape !== "" && !IMAGE_SHAPES.has(shape)))
-        return refuse("The shape is wide, tall or square. Nothing was spent.");
+        return refuse("The shape is wide, tall or square.");
     const agreed = row.agreed_price_usd;
     if (typeof agreed !== "number" || !Number.isFinite(agreed) || agreed <= 0 || agreed > 1000) {
-        return refuse("Give agreed_price_usd: the price for each image that the person said yes to. Nothing was spent.");
+        return refuse("Give agreed_price_usd: the price for each image that the person said yes to.");
     }
     // 1. The file's name, the vault and the right to write there, all before any credit.
     const file = pickImageFile(typeof row.file === "string" ? row.file : "", host.folder);
@@ -5210,13 +5266,13 @@ async function makeImage(host, args) {
         return refuse(file.error);
     const target = host.target(typeof row.vault === "string" ? row.vault.trim() : "");
     if ("error" in target)
-        return refuse(`${target.error} Nothing new was charged.`);
+        return refuse(target.error);
     const vault = await host.vaultRow(target.base);
     if (!vault)
-        return refuse("The vaults this AI can reach could not be read, so nothing was made or charged. Try again.");
+        return refuse("The vaults this AI can reach could not be read, so nothing was made. Try again.");
     if (!vault.write)
-        return refuse(`This AI may not write to ${target.base}. The person grants it Write on that vault in GilbApp, or picks another vault. Nothing new was charged.`);
-    const noNote = "The connector cannot keep its note of this image, so nothing was made or charged.";
+        return refuse(`This AI may not write to ${target.base}. The person grants it Write on that vault in GilbApp, or picks another vault.`);
+    const noNote = "The connector cannot keep its note of this image, so nothing was made.";
     if (host.stateDir === "")
         return refuse(noNote);
     try {
@@ -5227,7 +5283,7 @@ async function makeImage(host, args) {
     }
     sweepImageParts(host.stateDir);
     if (!prepareImageFolder(file.path, host.stateDir))
-        return refuse("No file can be written there. Nothing new was charged.");
+        return refuse("No file can be written there.");
     const folderKey = sha256Hex(realpathSync(host.folder));
     // The name without its ending: a picture that turns out to be a JPEG is the same request under .jpg.
     const stem = file.rel.slice(0, -file.ext.length - 1);
@@ -5241,6 +5297,7 @@ async function makeImage(host, args) {
             agreedMicros: Math.round(agreed * 1_000_000),
             vaultName: vault.name === null ? target.base : `${safeQuote(vault.name).slice(0, 80)} (${target.base})`,
             recordFile: join(host.stateDir, `${key}.json`),
+            charge,
         });
     }
     finally {
@@ -5248,19 +5305,22 @@ async function makeImage(host, args) {
     }
 }
 async function makeLockedImage(host, ask) {
-    const refuse = (text) => toolResult(text, true);
+    const refuse = (text) => ({ text, isError: true });
+    const { charge } = ask;
     const read = readImageRecord(ask.recordFile);
     if (read === "broken")
-        return refuse("The connector's note of this image cannot be read, so it is not asked for again: that could charge twice. Nothing new was charged.");
+        return refuse("The connector's note of this image cannot be read, so it is not asked for again: that could charge twice.");
     let record = read;
+    charge.earlier = record?.useId ? "taken" : record?.asked ? "maybe" : null;
     const there = imageFileHash(ask.file.path);
     if (there !== null && there !== record?.sha256) {
-        return refuse(`There is already a file ${ask.file.rel}, and nothing is written over. ${record ? "The image already asked for is not lost: move that file away and call again with the same input." : "Give a new file name. Nothing was spent."}`);
+        return refuse(`There is already a file ${ask.file.rel}, and nothing is written over. ${record ? "Move that file away and call again with the same input." : "Give a new file name."}`);
     }
     let use = null;
     if (there === null) {
         if (record?.address) {
-            return toolResult(`This image was made before and saved in the vault ${record.vault} at ${record.address}. It is not made again and nothing new was charged. For another image, give another file name.`, false);
+            charge.earlier = null;
+            return { text: `This image was made before and saved in the vault ${record.vault} at ${record.address}. It is not made again. For another image, give another file name.`, isError: false };
         }
         const got = await fetchImage(host, ask, record);
         if ("result" in got)
@@ -5272,9 +5332,13 @@ async function makeLockedImage(host, ask) {
         return refuse(IMAGE_CANT);
     // 5. The file is here: the vault, then "saved".
     if (!record.address) {
+        const now = pickImageFile(ask.file.rel, host.folder);
+        const bytes = now.ok && now.path === ask.file.path ? readNotedImage(ask.file.path, record.sha256) : null;
+        if (!bytes)
+            return refuse(`${ask.file.rel} is not the picture that was made any more, so it is not uploaded. Move it away and call make_image again with the same input.`);
         let sent;
         try {
-            sent = await host.upload(ask.target, ask.file.name, UPLOAD_TYPES[ask.file.ext], readFileSync(ask.file.path));
+            sent = await host.upload(ask.target, ask.file.name, UPLOAD_TYPES[ask.file.ext], bytes);
         }
         catch (err) {
             if (host.signal.aborted)
@@ -5289,12 +5353,14 @@ async function makeLockedImage(host, ask) {
         saveImageRecord(ask.recordFile, record);
     }
     const path = `/base/paid/use/${record.useId}`;
+    let ended = false;
     if (!record.told) {
         const told = await patiently(host, ask.deadline, () => host.call("POST", `${path}/saved`, {}));
         if (told.status === 200) {
             record = { ...record, told: true };
             saveImageRecord(ask.recordFile, record);
         }
+        ended = told.status === 403 && fields(told.body).error === "ai_not_allowed";
     }
     // What it cost and what is left, as they are now.
     const now = await host.call("GET", path);
@@ -5306,39 +5372,50 @@ async function makeLockedImage(host, ask) {
         !last ? "Cost: not told just now." : last.chargedMicros === null ? `Cost: about ${dollars(last.priceMicros, true)}.` : `Cost: ${dollars(last.chargedMicros, true)}.`,
         isMicros(balance) ? `Left: ${dollars(balance, false)}.` : "What is left is not told just now.",
     ];
-    if (!record.told)
-        lines.push(`GilbApp could not be told that it is saved, so it may save a second copy. ${IMAGE_AGAIN}`);
-    return toolResult(lines.join("\n"), false);
+    if (!record.told) {
+        // Calling again cannot help while the permission is ended.
+        const why = ended ? "because the person has ended this AI's permission to use their GilbApp credit, so it may save a second copy." : `so it may save a second copy. ${IMAGE_AGAIN}`;
+        lines.push(`GilbApp could not be told that it is saved, ${why}`);
+    }
+    return { text: lines.join("\n"), isError: false, done: true };
 }
 /** 2 to 6: the price, the use, the wait, the bytes into the file. */
 async function fetchImage(host, ask, earlier) {
-    const stop = (text, isError = true) => ({ result: toolResult(text, isError) });
+    const { charge } = ask;
+    const stop = (text, isError = true, after) => ({ result: { text, isError, ...(after ? { after } : {}) } });
+    /** A door's refusal. Once a use may be running, "not allowed" means the person ended the permission. */
+    const refused = async (answer) => {
+        if (answer.status !== 403 || fields(answer.body).error !== "ai_not_allowed" || !mayBeCharged(charge))
+            return stop(await paidRefusal(host, answer));
+        return stop("The person has ended this AI's permission to use their GilbApp credit.", true, `GilbApp saves it in the person's own vault. They can allow it again at ${creditLink()} . This AI's own vault: ${await host.ownVault()}.`);
+    };
     const input = { prompt: ask.words, ...(ask.shape ? { shape: ask.shape } : {}) };
     let record = earlier;
     let use = null;
-    /** 6. Saved already, or no longer kept: GilbApp takes an image up after 15 minutes. */
-    const elsewhere = (r) => {
+    /** 6. GilbApp takes an image up after 15 minutes. Only `saved: true` says that it did. */
+    const savedByApp = (r) => {
         const named = r.createdAt ? `Image ${new Date(r.createdAt).toISOString().slice(0, 10)} ${String(r.useId).slice(0, 6)}.png (or .jpg)` : "Image, with its date";
-        return stop(`This image is already saved or no longer kept, so it is not written here. GilbApp saves it in the person's own vault, named ${named}. Nothing new was charged.`, false);
+        return stop(`GilbApp saved this image in the person's own vault, named ${named}, so it is not written here.`, false);
     };
+    const gone = () => stop("This image is already saved or no longer kept, so it is not written here.", false);
     for (let round = 0; !record?.useId; round++) {
         const fromBefore = record !== null;
         if (!record) {
             const mine = await patiently(host, ask.deadline, () => host.call("GET", "/base/paid/mine"));
             if (mine.status !== 200)
-                return stop(await paidRefusal(host, mine));
+                return refused(mine);
             const service = parseMine(mine)?.service;
             if (!service)
                 return stop(IMAGE_CANT);
             const quote = await patiently(host, ask.deadline, () => host.call("POST", "/base/paid/quote", { service: service.id, input }));
             if (quote.status !== 200)
-                return stop(await paidRefusal(host, quote));
+                return refused(quote);
             const price = fields(quote.body).price_micros;
             if (!isMicros(price) || price <= 0)
                 return stop(IMAGE_CANT);
             // A price the person did not agree to starts nothing.
             if (price > ask.agreedMicros + IMAGE_PRICE_SLACK_MICROS) {
-                return stop(`The price is now ${dollars(price, true)} for one image, above the ${dollars(ask.agreedMicros, true)} the person agreed to. Nothing was made or charged. Ask the person before you go on.`);
+                return stop(`The price is now ${dollars(price, true)} for one image, above the ${dollars(ask.agreedMicros, true)} the person agreed to, so it is not made. Ask the person before you go on.`);
             }
             // Written before the platform is asked.
             record = { requestId: randomUUID(), service: service.id, priceMicros: price, folder: ask.folderKey };
@@ -5352,28 +5429,51 @@ async function fetchImage(host, ask, earlier) {
             input,
             price_micros: Math.min(asked.priceMicros, ask.agreedMicros + IMAGE_PRICE_SLACK_MICROS),
         };
-        const answer = await patiently(host, ask.deadline, () => host.call("POST", "/base/paid/use", body));
+        const before = asked.asked === true;
+        if (!before)
+            saveImageRecord(ask.recordFile, { ...asked, asked: true });
+        record = { ...asked, asked: true };
+        const answer = await patiently(host, ask.deadline, async () => {
+            const got = await host.call("POST", "/base/paid/use", body);
+            const code = fields(got.body).error;
+            // "busy" and "no_price" say that nothing was written; any other 5xx, like no answer, leaves it unknown.
+            if (got.status === 200)
+                charge.taken = true;
+            else if (got.status === 0 || (got.status >= 500 && code !== "busy" && code !== "no_price"))
+                charge.lost = true;
+            return got;
+        });
         const refusal = fields(answer.body);
+        const changed = answer.status === 409 && refusal.error === "price_changed";
         // These two come after the platform has looked for this request: it holds nothing for it.
-        if (answer.status === 409 && refusal.error === "price_changed") {
+        if (changed || answer.status === 402) {
+            // An answer lost in this call may still be on its way in: the note stays.
+            if (charge.lost)
+                return stop(IMAGE_NO_ANSWER);
+            charge.earlier = null;
+        }
+        if (changed) {
             rmSync(ask.recordFile, { force: true });
             record = null;
             if (round < 2 || fromBefore)
                 continue;
-            return stop("The price keeps changing. Nothing was made or charged. Try again in a moment.");
+            return stop("The price keeps changing, so nothing was made. Try again in a moment.");
         }
         if (answer.status === 402) {
             rmSync(ask.recordFile, { force: true });
             const left = refusal.balance_micros;
             const price = refusal.price_micros;
-            return stop(`The credit is too small${isMicros(left) && isMicros(price) ? `: ${dollars(left, false)} left, and this image is ${dollars(price, true)}` : ""}. Nothing was made or charged. Images made in this folder: ${imagesMadeIn(host.stateDir, ask.folderKey)}. The person can add credit at ${creditLink()} . This AI's own vault: ${await host.ownVault()}.`);
+            return stop(`The credit is too small${isMicros(left) && isMicros(price) ? `: ${dollars(left, false)} left, and this image is ${dollars(price, true)}` : ""}. Images made in this folder: ${imagesMadeIn(host.stateDir, ask.folderKey)}. The person can add credit at ${creditLink()} . This AI's own vault: ${await host.ownVault()}.`);
         }
-        if (answer.status !== 200)
-            return stop(await paidRefusal(host, answer));
+        if (answer.status !== 200) {
+            if (!before && !charge.lost)
+                saveImageRecord(ask.recordFile, asked);
+            return refused(answer);
+        }
         use = parseImageUse(refusal.use);
         if (!use)
             return stop(IMAGE_NO_ANSWER);
-        record = { ...asked, useId: use.id, createdAt: use.createdAt };
+        record = { ...record, useId: use.id, createdAt: use.createdAt };
         saveImageRecord(ask.recordFile, record);
     }
     const kept = record;
@@ -5387,35 +5487,38 @@ async function fetchImage(host, ask, earlier) {
         const answer = await patiently(host, ask.deadline, () => host.call("GET", path));
         if (answer.status === 404 && fields(answer.body).error === "no_use")
             return stop(IMAGE_UNKNOWN);
+        if (answer.status === 410)
+            return gone();
         if (answer.status !== 200)
-            return stop(await paidRefusal(host, answer));
+            return refused(answer);
         use = parseImageUse(fields(answer.body).use);
         if (!use)
             return stop(IMAGE_NO_ANSWER);
     }
     if (use.state === "failed") {
         rmSync(ask.recordFile, { force: true });
+        Object.assign(charge, { taken: false, lost: false, earlier: null });
         return stop("The image could not be made. A failed image costs nothing. The same call makes a new try.");
     }
     if (use.saved)
-        return elsewhere(kept);
+        return savedByApp(kept);
     const got = await patiently(host, ask.deadline, () => host.call("GET", `${path}/result`, undefined, true));
     const code = fields(got.body).error;
     if (got.status === 404 && code === "no_use")
         return stop(IMAGE_UNKNOWN);
     if (got.status === 410)
-        return elsewhere(kept);
+        return gone();
     if (code === "try_again")
         return stop(`The image is made but not ready to fetch. ${IMAGE_AGAIN}`, false);
     if (got.status !== 200 || !got.bytes)
-        return stop(await paidRefusal(host, got));
+        return refused(got);
     const type = got.bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
         ? "png"
         : got.bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff])) ? "jpg" : null;
     if (!type || got.bytes.length > UPLOAD_MAX_BYTES)
         return stop(`What came back is not a PNG or JPEG picture this connector can keep, so nothing was written. ${IMAGE_AGAIN}`);
     if (type !== ask.file.ext) {
-        return stop(`The picture is a .${type}, so it is not written as .${ask.file.ext}. Call make_image again with the file ending .${type} and everything else the same: it charges nothing new.`);
+        return stop(`The picture is a .${type}, so it is not written as .${ask.file.ext}. Call make_image again with the file ending .${type} and everything else the same: it is the same image, never charged twice.`);
     }
     // Checked again right before writing.
     const again = pickImageFile(ask.file.rel, host.folder);
