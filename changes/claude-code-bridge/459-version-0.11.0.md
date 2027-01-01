@@ -4,6 +4,6 @@ kind: added
 audience: user
 breaking: false
 action: none
-pr: PRNUM
+pr: 459
 ---
 claude-code-bridge 0.11.0: a chat can run on Grok, billed to the person's Grok subscription. Grok answers in chat only; code in a folder stays on Claude Code or Codex.
