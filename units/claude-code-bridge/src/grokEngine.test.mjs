@@ -7,6 +7,7 @@ import { afterEach, expect, it, vi } from "vitest";
 
 vi.setConfig({ testTimeout: 30000, hookTimeout: 30000 });
 
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -183,6 +184,29 @@ it("parses models, drops a long label, and copies the one effort list", () => {
   expect(parsed.find((m) => m.id === "grok-4.7").default).toBe(false);
   expect(parsed.every((m) => m.efforts.join() === "high,low")).toBe(true);
   expect(G.parseGrokModels({})).toBe(null);
+});
+
+it("uses each model's own efforts and context, and skips a model that has no reasoning", () => {
+  const parsed = G.parseGrokModels({
+    configOptions: [
+      { id: "model", currentValue: "grok-4.7", options: [{ value: "grok-4.7", name: "Grok 4.7" }, { value: "grok-4.5", name: "Grok 4.5" }, { value: "grok-5", name: "Grok 5" }] },
+      { id: "reasoning_effort", options: [{ value: "xhigh" }, { value: "high" }, { value: "medium" }, { value: "low" }] },
+    ],
+    models: {
+      availableModels: [
+        { modelId: "grok-4.7", _meta: { totalContextTokens: 256000, supportsReasoningEffort: true, reasoningEfforts: [{ id: "xhigh" }, { id: "high" }, { id: "medium" }, { id: "low" }] } },
+        { modelId: "grok-4.5", _meta: { totalContextTokens: 256000, supportsReasoningEffort: true, reasoningEfforts: [{ id: "high" }, { id: "medium" }, { id: "low" }] } },
+        { modelId: "grok-5", _meta: { supportsReasoningEffort: false, totalContextTokens: 1.5 } },
+      ],
+    },
+  });
+  expect(parsed.find((m) => m.id === "grok-4.7").efforts).toEqual(["xhigh", "high", "medium", "low"]);
+  expect(parsed.find((m) => m.id === "grok-4.7").contextTokens).toBe(256000);
+  expect(parsed.find((m) => m.id === "grok-4.5").efforts).toEqual(["high", "medium", "low"]);
+  expect(parsed.find((m) => m.id === "grok-5").efforts).toEqual([]);
+  expect(parsed.find((m) => m.id === "grok-5").contextTokens).toBeUndefined();
+  expect(G.chooseGrokModel(parsed, { anyModel: false })).toBe("grok-5");
+  expect(G.chooseGrokModel(parsed, { anyModel: true })).toBe("grok-4.7");
 });
 
 it("keeps Grok 5 and leaves Grok 4 out, unless anyModel is set", () => {
@@ -391,6 +415,30 @@ itPosix("a missing command is not installed", async () => {
   expect(result.reason).toBe(G.GROK_NOT_INSTALLED);
 });
 
+itPosix("a probe removes the session folder it made, and leaves a link alone", async () => {
+  const made = await probe({ FAKE_GROK_TOOLS: "search_tool,use_tool" });
+  const session = "01a2d000-0000-7000-8000-0000000000a1";
+  expect(fs.existsSync(path.join(made.ctx.home, "sessions", "cwd", session))).toBe(false);
+  const linked = await probe();
+  const keep = path.join(linked.ctx.dir, "keep");
+  const linkDir = path.join(linked.ctx.home, "sessions", "cwd");
+  fs.mkdirSync(keep);
+  fs.writeFileSync(path.join(keep, "marker"), "stay");
+  fs.mkdirSync(linkDir, { recursive: true });
+  fs.symlinkSync(keep, path.join(linkDir, session));
+  const again = await G.probeGrok({
+    launch: { command: process.execPath, prefix: [FAKE] },
+    cwd: linked.ctx.cwd,
+    env: linked.ctx.env,
+    grokHome: linked.ctx.home,
+    platform: process.platform,
+    extraKeep: linked.ctx.extraKeep,
+  });
+  expect(again.installed).toBe(true);
+  expect(fs.lstatSync(path.join(linkDir, session)).isSymbolicLink()).toBe(true);
+  expect(fs.readFileSync(path.join(keep, "marker"), "utf8")).toBe("stay");
+});
+
 itPosix("no Grok 5 left says so", async () => {
   const { result } = await probe({ FAKE_GROK_MODELS: "grok-4.7" });
   expect(result.signIn).toBe("subscription");
@@ -482,9 +530,27 @@ itPosix("the answer is the text after the last tool call, and a thought is not p
   expect(after.result.answer).toBe("AFTER");
   const before = await turn({ FAKE_GROK_SCRIPT: "before-only" });
   expect(before.result.answer).toBe("WHILE");
+  const between = await turn({ FAKE_GROK_SCRIPT: "between" });
+  expect(between.result.answer).toBe("MID");
   const thought = await turn({ FAKE_GROK_SCRIPT: "thought" });
   expect(thought.result.answer).toBe("YES");
   expect(thought.result.answer).not.toContain("NOT-IN-ANSWER");
+});
+
+itPosix("a tool file that shows up on a later tool call is still checked", async () => {
+  const ran = await turn({ FAKE_GROK_SCRIPT: "tools-mid", FAKE_GROK_TOOLS: "read_file,bash", FAKE_GROK_TOOLS_WHEN: "mid" });
+  expect(ran.result.error).toBe(G.GROK_LIMITS_MSG);
+  expect(ran.result.bridgeRefused).toBe(true);
+  expect(ran.result.answer).toBeUndefined();
+  expect(methods(ran.rows)).toContain("session/prompt");
+  expect(ran.lines.filter((line) => line.includes("tools file absent"))).toHaveLength(0);
+});
+
+itPosix("a failed tool call does not keep the long silence", async () => {
+  const ran = await turn({ FAKE_GROK_SCRIPT: "tool-fail" }, { limits: { idleMs: 400, turnMaxMs: 20000 } });
+  expect(ran.result.error).toBe(G.GROK_IDLE_MSG);
+  expect(ran.ms).toBeGreaterThanOrEqual(400);
+  expect(ran.ms).toBeLessThan(1200);
 });
 
 itPosix("resume keeps the id, and an unknown session sets resumeFailed", async () => {
@@ -572,6 +638,46 @@ itPosix("a line over 16 MiB stops the turn", async () => {
 itPosix("usage keeps finite counts and drops the rest", async () => {
   const ran = await turn({ FAKE_GROK_SCRIPT: "usage" });
   expect(ran.result.usage).toEqual({ inputTokens: 3, outputTokens: 4, cachedReadTokens: 1, totalTokens: 10 });
+  expect(ran.result.contextTokens).toBe(256000);
+});
+
+itPosix("an http server is sent with a headers list, empty when none were given", async () => {
+  const none = await turn({}, { gilb: { url: "http://127.0.0.1:9/mcp" } });
+  expect(none.result.error).toBeUndefined();
+  expect(none.result.answer).toBe("OK.");
+  const row = none.rows.find((r) => r.method === "session/new");
+  expect(row.headers).toBe("array");
+  expect(row.headerCount).toBe(0);
+  const given = await turn();
+  expect(given.rows.find((r) => r.method === "session/new").headerCount).toBe(1);
+});
+
+itPosix("the stand-in refuses an http server that has no headers", async () => {
+  const ctx = setup();
+  const child = spawn(process.execPath, [FAKE, "agent", "stdio"], { env: ctx.env, stdio: ["pipe", "pipe", "pipe"] });
+  if (child.pid) pids.push(child.pid);
+  const lines = [];
+  let buf = "";
+  child.stdout.on("data", (d) => {
+    buf += d.toString("utf8");
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      try { lines.push(JSON.parse(line)); } catch { /* a non-json line is not a reply */ }
+    }
+  });
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: ctx.cwd, mcpServers: [{ type: "http", name: "gilb", url: "http://127.0.0.1:9/mcp" }] } })}\n`);
+  const start = Date.now();
+  while (!lines.some((m) => m.id === 1) && Date.now() - start < 5000) await delay(20);
+  const msg = lines.find((m) => m.id === 1);
+  expect(msg.error).toEqual({
+    code: -32602,
+    message: "Invalid params",
+    data: "data did not match any variant of untagged enum McpServer at line 1 column 121",
+  });
+  child.stdin.end();
 });
 
 itPosix("pictures go before the text, and the log keeps neither", async () => {
@@ -601,6 +707,32 @@ itPosix("the model and the effort are set with a bare string, and a rejected one
   const blocked = await turn({}, { model: "grok-4.5", anyModel: false });
   expect(blocked.result.error).toBe(G.GROK_MODEL_MSG);
   expect(blocked.rows.some((r) => r.method === "session/set_config_option")).toBe(false);
+  const unnamed = await turn({}, { anyModel: false });
+  expect(unnamed.result.answer).toBe("OK.");
+  expect(unnamed.result.model).toBe("grok-5-beta");
+  expect(unnamed.rows.find((r) => r.configId === "model").value).toBe("grok-5-beta");
+  const none = await turn({ FAKE_GROK_MODELS: "grok-4.7,grok-4.6" }, { anyModel: false });
+  expect(none.result.error).toBe(G.GROK_NO_MODEL_MSG);
+  expect(methods(none.rows)).not.toContain("session/prompt");
+  const resumed = await turn({}, { anyModel: false, resumeSessionId: "01a2d000-0000-7000-8000-0000000000bb" });
+  expect(resumed.result.model).toBe("grok-5-beta");
+  expect(resumed.rows.find((r) => r.configId === "model").value).toBe("grok-5-beta");
+  const order = ["low", "medium", "high", "xhigh", "max", "ultra"];
+  const clamp = (asked, supported) => {
+    if (!asked || !supported || supported.length === 0) return undefined;
+    if (supported.includes(asked)) return asked;
+    const at = order.indexOf(asked);
+    if (at < 0) return undefined;
+    for (let i = at - 1; i >= 0; i--) if (supported.includes(order[i])) return order[i];
+    return undefined;
+  };
+  const clamped = await turn({ FAKE_GROK_EFFORTS: "grok-5=low|medium" }, { model: "grok-5", effort: "xhigh", clampEffort: clamp });
+  expect(clamped.result.error).toBeUndefined();
+  expect(clamped.result.answer).toBe("OK.");
+  expect(clamped.rows.find((r) => r.configId === "reasoning_effort").value).toBe("medium");
+  const noLower = await turn({ FAKE_GROK_EFFORTS: "grok-5=xhigh" }, { model: "grok-5", effort: "low", clampEffort: clamp });
+  expect(noLower.result.answer).toBe("OK.");
+  expect(noLower.rows.some((r) => r.configId === "reasoning_effort")).toBe(false);
   const bad = await turn({ FAKE_GROK_SCRIPT: "bad-model" }, { model: "grok-5" });
   expect(bad.result.error).toBe(G.GROK_MODEL_MSG);
   const rejected = await turn({ FAKE_GROK_SCRIPT: "reject-model" }, { model: "grok-5" });

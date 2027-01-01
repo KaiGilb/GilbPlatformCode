@@ -1,7 +1,7 @@
 /**
  * One Grok chat turn over `grok agent stdio` (ACP JSON-RPC), on the person's own Grok subscription.
- * Not wired into the bridge yet. Facts marked "measured" are from grok 1.0.77 on 2027-01-01
- * (probe runs b1 and b1b). Anything else is named as a guess.
+ * The bridge calls these. Facts marked "measured" are from grok 1.0.77 on 2027-01-01
+ * (probe runs b1 and b1b, and the four-turn, picture and probe-disk runs). Anything else is named as a guess.
  *
  * The page only ever sees the exported sentences, or "Grok: " plus a path-stripped error.
  * This file never reads auth.json, and a log line is kinds, ids, counts and times only.
@@ -126,6 +126,8 @@ export interface GrokModel {
   label: string;
   default: boolean;
   efforts: string[];
+  /** `models.availableModels[]._meta.totalContextTokens`. Absent when that reply has none. */
+  contextTokens?: number;
 }
 
 export interface GrokUsage {
@@ -144,6 +146,8 @@ export interface GrokTurnResult {
   sessionId: string;
   model: string;
   usage?: GrokUsage;
+  /** The chosen model's `_meta.totalContextTokens`. Absent when that reply has none. */
+  contextTokens?: number;
   resumeFailed?: true;
   bridgeRefused?: true;
   signInRefused?: true;
@@ -195,6 +199,11 @@ export interface GrokTurnInput {
   resumeSessionId?: string;
   gilb: GrokGilb;
   anyModel: boolean;
+  /**
+   * Maps an asked effort onto one this model lists. The bridge passes its own `clampEffort`.
+   * Absent: an effort the model lists is sent, and any other effort is left unset. The turn is not failed for it.
+   */
+  clampEffort?: (asked: string | undefined, supported: readonly string[] | undefined) => string | undefined;
   limits: { idleMs: number; turnMaxMs: number };
   log: (line: string) => void;
   onChild: (child: ChildProcess) => void;
@@ -217,6 +226,8 @@ export interface GrokProbeInput {
   platform?: string;
   extraKeep?: readonly string[];
   log?: (line: string) => void;
+  /** Each child, including the short version and models runs, before this function waits on it. */
+  onChild?: (child: ChildProcess) => void;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -546,19 +557,7 @@ function optionLabel(v: unknown): string {
   return typeof label === "string" ? label : "";
 }
 
-/**
- * Models from `session/new` `configOptions` (id "model") and the one `reasoning_effort` select.
- * Measured: that select is the current model's efforts only. `models.availableModels` on the same result
- * carries a list per model, and those lists were the same four (xhigh, high, medium, low) on 2027-01-01.
- * Until a reply shows them differing, every model gets the one list configOptions gives.
- * A model id that is not a short token, or a label longer than 60 characters, is left out. null when the model select is missing.
- */
-export function parseGrokModels(result: unknown): GrokModel[] | null {
-  const root = isRecord(result) ? result : null;
-  const options = root && Array.isArray(root.configOptions) ? root.configOptions : null;
-  if (!options) return null;
-  const modelOpt = options.find((o) => isRecord(o) && o.id === "model");
-  if (!isRecord(modelOpt) || !Array.isArray(modelOpt.options)) return null;
+function configEfforts(options: unknown[]): string[] {
   const effortOpt = options.find((o) => isRecord(o) && o.id === "reasoning_effort");
   const efforts: string[] = [];
   if (isRecord(effortOpt) && Array.isArray(effortOpt.options)) {
@@ -567,6 +566,52 @@ export function parseGrokModels(result: unknown): GrokModel[] | null {
       if (MODEL_ID_RE.test(id) && !efforts.includes(id)) efforts.push(id);
     }
   }
+  return efforts;
+}
+
+function modelMeta(root: Record<string, unknown>, id: string): Record<string, unknown> | null {
+  const models = isRecord(root.models) && Array.isArray(root.models.availableModels) ? root.models.availableModels : [];
+  for (const item of models) {
+    if (isRecord(item) && item.modelId === id && isRecord(item._meta)) return item._meta;
+  }
+  return null;
+}
+
+/**
+ * Efforts for one model. `models.availableModels[]._meta.reasoningEfforts[].id` is per model
+ * (measured on grok 1.0.77, 2027-01-01, b1/out/G3.jsonl: grok-4.5 has high, medium, low; the others there also have xhigh).
+ * `supportsReasoningEffort: false` means this model has no effort, so the shared list is not used.
+ * A model with no list of its own, that does not say that, gets the `configOptions` list.
+ */
+function effortsFor(meta: Record<string, unknown> | null, fallback: readonly string[]): string[] {
+  if (!meta) return [...fallback];
+  if (meta.supportsReasoningEffort === false) return [];
+  if (!Array.isArray(meta.reasoningEfforts)) return [...fallback];
+  const efforts: string[] = [];
+  for (const item of meta.reasoningEfforts) {
+    const id = isRecord(item) && typeof item.id === "string" ? item.id : "";
+    if (MODEL_ID_RE.test(id) && !efforts.includes(id)) efforts.push(id);
+  }
+  return efforts.length > 0 ? efforts : [...fallback];
+}
+
+function contextTokensOf(meta: Record<string, unknown> | null): number | undefined {
+  const n = meta?.totalContextTokens;
+  if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > Number.MAX_SAFE_INTEGER) return undefined;
+  return n;
+}
+
+/**
+ * Models from `session/new` `configOptions` (id "model"), with each model's own efforts and context from `models.availableModels`.
+ * A model id that is not a short token, or a label longer than 60 characters, is left out. null when the model select is missing.
+ */
+export function parseGrokModels(result: unknown): GrokModel[] | null {
+  const root = isRecord(result) ? result : null;
+  const options = root && Array.isArray(root.configOptions) ? root.configOptions : null;
+  if (!options || !root) return null;
+  const modelOpt = options.find((o) => isRecord(o) && o.id === "model");
+  if (!isRecord(modelOpt) || !Array.isArray(modelOpt.options)) return null;
+  const fallback = configEfforts(options);
   const current = typeof modelOpt.currentValue === "string" ? modelOpt.currentValue : "";
   const models: GrokModel[] = [];
   for (const item of modelOpt.options) {
@@ -574,9 +619,20 @@ export function parseGrokModels(result: unknown): GrokModel[] | null {
     if (!MODEL_ID_RE.test(id)) continue;
     const label = optionLabel(item);
     if (label.length > LABEL_MAX) continue;
-    models.push({ id, label: label || id, default: id === current, efforts: [...efforts] });
+    const meta = modelMeta(root, id);
+    const row: GrokModel = { id, label: label || id, default: id === current, efforts: effortsFor(meta, fallback) };
+    const context = contextTokensOf(meta);
+    if (context !== undefined) row.contextTokens = context;
+    models.push(row);
   }
   return models;
+}
+
+/** The allowed model marked default, else the first allowed model. null when none of them is allowed. */
+export function chooseGrokModel(models: readonly GrokModel[] | null, opts: { anyModel: boolean }): string | null {
+  if (!models) return null;
+  const allowed = models.filter((m) => grokModelAllowed(m.id, opts));
+  return allowed.find((m) => m.default)?.id ?? allowed[0]?.id ?? null;
 }
 
 /** True for `grok-<major>` with major >= 5. `anyModel` (tests, and a measured run on 4.7) allows any grok id that matches the token rule. */
@@ -611,8 +667,18 @@ function isUseTool(update: Record<string, unknown>): boolean {
   return Boolean(raw && typeof raw.tool_name === "string" && raw.tool_name);
 }
 
+function statusIs(update: Record<string, unknown>, name: string): boolean {
+  return typeof update.status === "string" && update.status.toLowerCase() === name;
+}
+
+/** A foreign use_tool is still allowed until Grok reports it completed. `failed` is Grok's own refusal, not a completed call. */
 function completed(update: Record<string, unknown>): boolean {
-  return typeof update.status === "string" && update.status.toLowerCase() === "completed";
+  return statusIs(update, "completed");
+}
+
+/** A call that completed or failed is finished, so it no longer holds the silence limit open. */
+function toolOver(update: Record<string, unknown>): boolean {
+  return statusIs(update, "completed") || statusIs(update, "failed");
 }
 
 export interface GrokToolDecision {
@@ -708,6 +774,49 @@ export function grokToolsOfSession(grokHome: string, sessionId: string): string[
   return null;
 }
 
+/**
+ * Removes the folder this session left under `<grokHome>/sessions`. A link is left where it is, and the walk does not follow one.
+ * Used after a probe, which makes a session and then has no further use for it.
+ */
+function removeGrokSession(grokHome: string, sessionId: string): void {
+  if (!sessionId || sessionId.includes("/") || sessionId.includes("\\") || sessionId === "." || sessionId === "..") return;
+  const root = path.join(grokHome, "sessions");
+  let rootStat: fs.Stats;
+  try {
+    rootStat = fs.lstatSync(root);
+  } catch {
+    return;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return;
+  const stack = [root];
+  let seen = 0;
+  while (stack.length) {
+    const dir = stack.pop();
+    if (!dir) break;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (++seen > 4000) return;
+      const full = path.join(dir, ent.name);
+      if (ent.isSymbolicLink()) continue;
+      if (!ent.isDirectory()) continue;
+      if (ent.name === sessionId) {
+        try {
+          if (!fs.lstatSync(full).isSymbolicLink()) fs.rmSync(full, { recursive: true, force: true });
+        } catch {
+          // The probe still answers. A folder left behind is not a failed hello.
+        }
+        return;
+      }
+      stack.push(full);
+    }
+  }
+}
+
 function samePair(names: readonly string[]): boolean {
   if (names.length !== PAIR.length) return false;
   const set = new Set(names);
@@ -799,10 +908,8 @@ function headerList(headers: GrokGilb["headers"]): { name: string; value: string
 }
 
 function gilbServer(gilb: GrokGilb): Record<string, unknown> {
-  const server: Record<string, unknown> = { type: "http", name: "gilb", url: gilb.url };
-  const headers = headerList(gilb.headers);
-  if (headers.length > 0) server.headers = headers;
-  return server;
+  // grok 1.0.77 answers -32602 when an http server omits headers (untagged enum McpServer). An empty list is accepted (measured 2027-01-01, b3/diag-mcp).
+  return { type: "http", name: "gilb", url: gilb.url, headers: headerList(gilb.headers) };
 }
 
 const CLIENT = {
@@ -913,7 +1020,7 @@ interface Ran {
   missing: boolean;
 }
 
-function runOnce(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, platform: string): Promise<Ran> {
+function runOnce(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, platform: string, onChild?: (child: ChildProcess) => void): Promise<Ran> {
   return new Promise((resolve) => {
     let child: ChildProcess;
     try {
@@ -922,6 +1029,7 @@ function runOnce(command: string, args: string[], cwd: string, env: NodeJS.Proce
       resolve({ code: null, stdout: "", stderr: "", timedOut: false, missing: errno(e) === "ENOENT" });
       return;
     }
+    onChild?.(child);
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -963,7 +1071,7 @@ export async function probeGrok(input: GrokProbeInput): Promise<GrokProbeResult>
   if (platform === "win32") return { ...blankProbe("unknown"), reason: GROK_WINDOWS_MSG };
   const env = isolatedEnv(input.env, input.grokHome, platform, input.extraKeep);
   const prefix = input.launch.prefix ? [...input.launch.prefix] : [];
-  const versionRun = await runOnce(input.launch.command, [...prefix, "--version"], input.cwd, env, VERSION_MS, platform);
+  const versionRun = await runOnce(input.launch.command, [...prefix, "--version"], input.cwd, env, VERSION_MS, platform, input.onChild);
   if (versionRun.missing) return { ...blankProbe("unknown"), reason: GROK_NOT_INSTALLED };
   if (versionRun.timedOut) return { ...blankProbe("unknown"), installed: true, failed: true };
   const version = grokVersionOf(`${versionRun.stdout}\n${versionRun.stderr}`);
@@ -977,6 +1085,7 @@ export async function probeGrok(input: GrokProbeInput): Promise<GrokProbeResult>
     env,
     STEP_MS,
     platform,
+    input.onChild,
   );
   if (modelsRun.timedOut || modelsRun.missing) {
     return { installed: true, version, supported, signIn: "unknown", models: null, failed: true };
@@ -992,11 +1101,15 @@ export async function probeGrok(input: GrokProbeInput): Promise<GrokProbeResult>
     if (errno(e) === "ENOENT") return { installed: false, version, supported, signIn, models: null, reason: GROK_NOT_INSTALLED };
     return { installed: true, version, supported, signIn, models: null, failed: true };
   }
+  input.onChild?.(child);
   const rpc = new GrokRpc(child);
   let failed = false;
+  let probeSession = "";
   try {
     const init = await rpc.request("initialize", CLIENT, STEP_MS);
     const created = await rpc.request("session/new", { cwd: input.cwd, mcpServers: [] }, STEP_MS);
+    const createdRow = isRecord(created) ? created : {};
+    probeSession = typeof createdRow.sessionId === "string" ? createdRow.sessionId : "";
     const parsed = parseGrokModels(created);
     const anyModel = input.anyModel === true;
     const models = parsed ? parsed.filter((m) => grokModelAllowed(m.id, { anyModel })) : null;
@@ -1014,6 +1127,7 @@ export async function probeGrok(input: GrokProbeInput): Promise<GrokProbeResult>
     }
     return { installed: true, version, supported, signIn, models: null, reason: GROK_UNREADABLE_MSG };
   } finally {
+    if (probeSession) removeGrokSession(input.grokHome, probeSession);
     if (!rpc.hasExited()) await killGroup(child.pid, platform);
     else if (failed) await killGroup(child.pid, platform);
   }
@@ -1074,6 +1188,7 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
   const openTools = new Set<string>();
   let before = "";
   let after = "";
+  let lastText = "";
   let sawTool = false;
   let toolsCheckedLater = false;
   let toolsMissingLogged = false;
@@ -1095,12 +1210,14 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
     }
     if (kind === "agent_thought_chunk") return;
     if (kind !== "tool_call" && kind !== "tool_call_update") return;
+    const segment = (sawTool ? after : before).trim();
+    if (segment) lastText = segment;
     sawTool = true;
     after = "";
     const decision = grokToolAllowed(update, allowedIds);
     if (decision.ok && decision.id) {
       allowedIds.add(decision.id);
-      if (completed(update)) openTools.delete(decision.id);
+      if (toolOver(update)) openTools.delete(decision.id);
       else openTools.add(decision.id);
     }
     if (!decision.ok) {
@@ -1109,23 +1226,31 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
     }
   };
 
+  const readToolFile = (): "pair" | "bad" | "missing" => {
+    if (!sessionId || toolsCheckedLater) return toolsCheckedLater ? "pair" : "missing";
+    const names = grokToolsOfSession(input.grokHome, sessionId);
+    if (names === null) return "missing";
+    toolsCheckedLater = true;
+    if (!samePair(names)) {
+      input.log(`grok tools count=${names.length}`);
+      guard.current = { sessionId, model: "", error: GROK_LIMITS_MSG, bridgeRefused: true };
+      return "bad";
+    }
+    return "pair";
+  };
+  const noteMissing = (): void => {
+    if (toolsMissingLogged || !sessionId) return;
+    toolsMissingLogged = true;
+    input.log(`grok tools file absent session=${sessionId}`);
+  };
+
   rpc.onNotification((method, params) => {
     if (method !== "session/update") return;
     const update = isRecord(params.update) ? params.update : null;
     if (!update) return;
-    if (!toolsCheckedLater && sessionId) {
-      toolsCheckedLater = true;
-      const names = grokToolsOfSession(input.grokHome, sessionId);
-      if (names === null) {
-        if (!toolsMissingLogged) {
-          toolsMissingLogged = true;
-          input.log(`grok tools file absent session=${sessionId}`);
-        }
-      } else if (!samePair(names)) {
-        input.log(`grok tools count=${names.length}`);
-        guard.current = { sessionId, model: "", error: GROK_LIMITS_MSG, bridgeRefused: true };
-        return;
-      }
+    const kind = update.sessionUpdate;
+    if (!toolsCheckedLater && sessionId && (kind === "tool_call" || kind === "tool_call_update")) {
+      if (readToolFile() === "bad") return;
     }
     guardUpdate(update);
   });
@@ -1151,13 +1276,23 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
     return null;
   };
 
-  async function finishCancel(): Promise<void> {
-    if (sessionId) {
-      try { rpc.notify("session/cancel", { sessionId }); } catch { /* the pipe may already be closed */ }
-      await delay(CANCEL_WAIT_MS);
-    }
-    await killGroup(child.pid, platform);
+  // One shared stop. Stop during initialize, or during the prompt, both send session/cancel once, wait, then end the group.
+  let stopPromise: Promise<void> | null = null;
+  function finishCancel(): Promise<void> {
+    if (stopPromise) return stopPromise;
+    stopPromise = (async () => {
+      if (sessionId) {
+        try { rpc.notify("session/cancel", { sessionId }); } catch { /* the pipe may already be closed */ }
+        await delay(CANCEL_WAIT_MS);
+      }
+      await killGroup(child.pid, platform);
+    })();
+    return stopPromise;
   }
+  const cancelTimer = setInterval(() => {
+    if ((cancelled || input.isCancelled()) && !stopPromise) void finishCancel();
+  }, 50);
+  if (typeof cancelTimer.unref === "function") cancelTimer.unref();
 
   try {
     if (wantStop() === "cancel") {
@@ -1205,14 +1340,23 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
       }
       return currentOf(latest, configId) === value;
     };
-    if (input.model !== undefined && input.model !== model) {
-      if (!grokModelAllowed(input.model, { anyModel: input.anyModel })) return { sessionId, model, error: GROK_MODEL_MSG };
-      if (!await setOption("model", input.model)) return { sessionId, model, error: GROK_MODEL_MSG };
+    const allow = { anyModel: input.anyModel };
+    if (input.model !== undefined && !grokModelAllowed(input.model, allow)) return { sessionId, model, error: GROK_MODEL_MSG };
+    const chosen = input.model ?? chooseGrokModel(parseGrokModels(created), allow);
+    if (input.model === undefined && !chosen) return { sessionId, model, error: GROK_NO_MODEL_MSG };
+    if (chosen && chosen !== model) {
+      if (!await setOption("model", chosen)) return { sessionId, model, error: GROK_MODEL_MSG };
       model = currentOf(latest, "model");
     }
-    if (input.effort !== undefined && input.effort !== currentOf(latest, "reasoning_effort")) {
-      if (!MODEL_ID_RE.test(input.effort)) return { sessionId, model, error: GROK_MODEL_MSG };
-      if (!await setOption("reasoning_effort", input.effort)) return { sessionId, model, error: GROK_MODEL_MSG };
+    if (input.effort !== undefined) {
+      const supported = parseGrokModels(latest)?.find((m) => m.id === model)?.efforts ?? [];
+      const picked = input.clampEffort
+        ? input.clampEffort(input.effort, supported)
+        : (supported.includes(input.effort) ? input.effort : undefined);
+      if (picked && picked !== currentOf(latest, "reasoning_effort")) {
+        if (!MODEL_ID_RE.test(picked)) return { sessionId, model, error: GROK_MODEL_MSG };
+        if (!await setOption("reasoning_effort", picked)) return { sessionId, model, error: GROK_MODEL_MSG };
+      }
     }
     // The file is absent until a prompt has run (measured, b2/when.json), so a fresh session is checked on the first update.
     // A file already on disk from an earlier turn is checked here, before any prompt.
@@ -1271,16 +1415,27 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
     }
     const stopped = guard.current;
     if (stopped) return { sessionId, model, error: stopped.error ?? GROK_GUARD_MSG, bridgeRefused: true };
+    if (!toolsCheckedLater) {
+      const seen = readToolFile();
+      if (seen === "bad" || guard.current) return { sessionId, model, error: GROK_LIMITS_MSG, bridgeRefused: true };
+      if (seen === "missing") noteMissing();
+    }
     const stop = isRecord(result) && typeof result.stopReason === "string" ? result.stopReason : "";
     const usage = usageOf(result);
-    const spoken = textOfStop(stop, after, before);
+    const spoken = textOfStop(stop, after, lastText || before);
     const out: GrokTurnResult = { sessionId, model };
     if (spoken.answer !== undefined) out.answer = spoken.answer;
     if (spoken.error !== undefined) out.error = spoken.error;
     if (usage) out.usage = usage;
+    const window = parseGrokModels(latest)?.find((m) => m.id === model)?.contextTokens;
+    if (window !== undefined) out.contextTokens = window;
     input.log(`grok end stop=${stop || "none"} ms=${Date.now() - started}`);
     return out;
   } catch (e) {
+    if (cancelled || input.isCancelled()) {
+      await finishCancel();
+      return { sessionId: sessionId ?? "", model: "", error: GROK_NO_ANSWER_MSG };
+    }
     if (e instanceof GrokCallError && e.kind === "exit" && e.message === "ENOENT") {
       return empty(GROK_NOT_INSTALLED);
     }
@@ -1299,11 +1454,11 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
     const message = e instanceof Error ? e.message : "the request failed";
     return { sessionId: sessionId ?? "", model: "", error: pageError(input.noPaths, message) };
   } finally {
-    if (expectFileLater && !toolsMissingLogged && sessionId && grokToolsOfSession(input.grokHome, sessionId) === null) {
-      input.log(`grok tools file absent session=${sessionId}`);
-    }
+    clearInterval(cancelTimer);
+    if (expectFileLater && !toolsCheckedLater && sessionId && grokToolsOfSession(input.grokHome, sessionId) === null) noteMissing();
     if (input.hold) input.hold.current = null;
     try { child.stdin?.end(); } catch { /* already closed */ }
+    if (stopPromise) await stopPromise;
     await killGroup(child.pid, platform);
   }
 }

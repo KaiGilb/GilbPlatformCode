@@ -8,7 +8,9 @@
  * (cached_token and grok.com, defaultAuthMethodId cached_token) and for signed-out (grok.com only,
  * default null); session/new configOptions selects; tool_call / tool_call_update / request_permission
  * field names; prompt blocks; the 403 error object; session/resume of an unknown id
- * (code -32603, "Path not found.", data.code FS_NOT_FOUND).
+ * (code -32603, "Path not found.", data.code FS_NOT_FOUND); an http server with no headers
+ * (code -32602, "Invalid params", data "data did not match any variant of untagged enum McpServer at line 1 column 121").
+ * An empty headers list is accepted.
  *
  * Guess (not measured on that day): stopReason max_tokens, max_turn_requests and refusal;
  * an HTTP 429 or 402 error object (the 403 object is the measured shape, with the status changed);
@@ -29,6 +31,7 @@ const log = (o) => logPath && fs.appendFileSync(logPath, JSON.stringify({ pid: p
 log({
   event: "boot",
   argv,
+  cwd: process.cwd(),
   envNames: Object.keys(process.env).sort(),
   canary: Object.values(process.env).some((v) => String(v).includes("GROK-CANARY-VALUE")),
   ignoreTerm: process.env.FAKE_GROK_IGNORE_TERM === "1",
@@ -71,6 +74,8 @@ const respondError = (id, code, message, data) => {
   const error = data === undefined ? { code, message } : { code, message, data };
   write({ jsonrpc: "2.0", id, error });
 };
+/** grok 1.0.77, measured 2027-01-01: session/new with an http server and no headers field. */
+const MCP_SERVER_DATA = "data did not match any variant of untagged enum McpServer at line 1 column 121";
 
 function modelRows() {
   const raw = process.env.FAKE_GROK_MODELS;
@@ -87,6 +92,40 @@ function modelRows() {
 
 let currentModel = "grok-4.7";
 let currentEffort = "high";
+
+const SHARED_EFFORTS = ["xhigh", "high", "medium", "low"];
+
+function effortOverride(id) {
+  const raw = process.env.FAKE_GROK_EFFORTS || "";
+  for (const part of raw.split(";")) {
+    const cut = part.indexOf("=");
+    if (cut <= 0) continue;
+    if (part.slice(0, cut).trim() === id) return part.slice(cut + 1).trim();
+  }
+  return null;
+}
+
+function availableModels() {
+  const models = [];
+  for (const [id, name] of modelRows()) {
+    if (!/^[a-z0-9][a-z0-9.-]{0,62}$/.test(id)) continue;
+    const over = effortOverride(id);
+    const meta = { totalContextTokens: 256000 };
+    if (over === "none") {
+      meta.supportsReasoningEffort = false;
+    } else {
+      const ids = over ? over.split("|").map((s) => s.trim()).filter(Boolean) : SHARED_EFFORTS;
+      meta.supportsReasoningEffort = true;
+      meta.reasoningEfforts = ids.map((effort) => ({ id: effort, value: effort }));
+    }
+    models.push({ modelId: id, name, _meta: meta });
+  }
+  return models;
+}
+
+function sessionModels() {
+  return { currentModelId: currentModel, availableModels: availableModels() };
+}
 
 function configOptions() {
   return [
@@ -199,30 +238,53 @@ function finish(id, stop, meta) {
   respond(id, { stopReason: stop, _meta });
 }
 
+let rpcSeq = 1;
+let lastPrompt = "";
+
+function resultText(body) {
+  try {
+    const msg = JSON.parse(body);
+    const part = msg && msg.result && Array.isArray(msg.result.content) ? msg.result.content[0] : null;
+    return part && typeof part.text === "string" ? part.text : "";
+  } catch {
+    return "";
+  }
+}
+
+async function postGilb(method, params) {
+  const id = rpcSeq++;
+  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  for (const item of gilbHeaders) headers[item.name] = item.value;
+  const res = await fetch(gilbUrl, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+  });
+  const text = await res.text();
+  return { status: res.status, text };
+}
+
 async function callGilb() {
   if (!gilbUrl) {
     log({ event: "gilb-call", name: null, status: 0 });
-    return;
+    return "";
   }
-  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
-  for (const item of gilbHeaders) headers[item.name] = item.value;
-  const post = async (method, params) => {
-    const res = await fetch(gilbUrl, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    });
-    await res.text();
-    return res.status;
-  };
   try {
-    await post("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-grok", version: "0" } });
-    await post("tools/list", {});
-    const status = await post("tools/call", { name: "echo_word", arguments: { word: "pine" } });
-    log({ event: "gilb-call", name: "echo_word", status });
+    await postGilb("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-grok", version: "0" } });
+    await postGilb("tools/list", {});
+    if (lastPrompt.includes("PARENT")) {
+      const n = lastPrompt.includes("FOUR") ? 4 : 1;
+      const calls = await Promise.all(Array.from({ length: n }, () => postGilb("tools/call", { name: "run_named_role", arguments: { role: "Echo", task: "hop" } })));
+      for (const c of calls) log({ event: "gilb-call", name: "run_named_role", status: c.status });
+      return calls.map((c) => resultText(c.text)).join("\n");
+    }
+    const called = await postGilb("tools/call", { name: "echo_word", arguments: { word: "pine" } });
+    log({ event: "gilb-call", name: "echo_word", status: called.status });
+    return "";
   } catch {
     // The test's server was not there. status 0 is that failure.
     log({ event: "gilb-call", name: "echo_word", status: 0 });
+    return "";
   }
 }
 
@@ -266,6 +328,29 @@ async function play(id) {
     if (slowTimer === null) return;
     chunk("agent_message_chunk", "LATE");
     finish(id, "end_turn");
+    return;
+  }
+  if (script === "between") {
+    chunk("agent_message_chunk", "BEFORE");
+    toolCall("tc-1", "use_tool", { tool_name: "gilb__echo_word", tool_input: { word: "x" } }, "use_tool");
+    chunk("agent_message_chunk", "MID");
+    toolUpdate("tc-1", { status: "completed" });
+    toolCall("tc-2", "use_tool", { tool_name: "gilb__echo_word", tool_input: { word: "y" } }, "use_tool");
+    toolUpdate("tc-2", { status: "completed" });
+    finish(id, "end_turn");
+    return;
+  }
+  if (script === "tools-mid") {
+    chunk("agent_message_chunk", "FIRST");
+    writeTools(currentSession);
+    toolCall("tc-mid", "use_tool", { tool_name: "gilb__echo_word", tool_input: {} }, "use_tool");
+    chunk("agent_message_chunk", "SHOULD-NOT");
+    finish(id, "end_turn");
+    return;
+  }
+  if (script === "tool-fail") {
+    toolCall("tc-open", "use_tool", { tool_name: "gilb__slow_tool", tool_input: {} }, "use_tool", "Pending");
+    toolUpdate("tc-open", { status: "failed" });
     return;
   }
   if (script === "before-after" || script === "before-only") {
@@ -342,9 +427,14 @@ async function play(id) {
     finish(id, "end_turn");
     return;
   }
+  if (lastPrompt.includes("HOP-TURN")) {
+    chunk("agent_message_chunk", "HOP-ANSWER");
+    finish(id, "end_turn");
+    return;
+  }
   if (script === "call-gilb") {
-    await callGilb();
-    chunk("agent_message_chunk", "CALLED");
+    const text = await callGilb();
+    chunk("agent_message_chunk", lastPrompt.includes("PARENT") ? (text || "CALLED") : "CALLED");
     finish(id, "end_turn");
     return;
   }
@@ -404,9 +494,14 @@ async function handle(msg) {
     return;
   }
   if (msg.method === "session/new" || msg.method === "session/resume") {
+    const servers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
+    if (servers.some((s) => !s || typeof s !== "object" || !Array.isArray(s.headers))) {
+      respondError(id, -32602, "Invalid params", MCP_SERVER_DATA);
+      return;
+    }
     currentSession = msg.method === "session/resume" && typeof params.sessionId === "string" ? params.sessionId : SESSION;
     if ((process.env.FAKE_GROK_TOOLS_WHEN || "before") === "before") writeTools(currentSession);
-    const result = { models: {}, configOptions: configOptions(), _meta: { modelId: currentModel } };
+    const result = { models: sessionModels(), configOptions: configOptions(), _meta: { modelId: currentModel } };
     if (msg.method === "session/new") result.sessionId = currentSession;
     respond(id, result);
     return;
@@ -420,7 +515,7 @@ async function handle(msg) {
       if (params.configId === "model" && typeof params.value === "string") currentModel = params.value;
       if (params.configId === "reasoning_effort" && typeof params.value === "string") currentEffort = params.value;
     }
-    respond(id, { configOptions: configOptions() });
+    respond(id, { models: sessionModels(), configOptions: configOptions() });
     return;
   }
   if (msg.method === "session/prompt") {
@@ -447,7 +542,12 @@ async function onLine(line) {
   if (typeof msg.method === "string") {
     const params = msg.params && typeof msg.params === "object" ? msg.params : {};
     const rec = { event: "in", method: msg.method, hasJsonrpc, id: msg.id ?? null };
-    if (msg.method === "session/prompt" && Array.isArray(params.prompt)) rec.blocks = params.prompt.map((b) => (b && b.type) || "");
+    if (msg.method === "session/prompt" && Array.isArray(params.prompt)) {
+      rec.blocks = params.prompt.map((b) => (b && b.type) || "");
+      const text = params.prompt.filter((b) => b && b.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
+      lastPrompt = text;
+      rec.promptHasHistory = text.includes("Earlier in this conversation:");
+    }
     if (msg.method === "session/set_config_option") {
       rec.configId = params.configId ?? null;
       rec.valueType = typeof params.value;
@@ -461,8 +561,17 @@ async function onLine(line) {
         gilbHeaders = Array.isArray(http.headers) ? http.headers.filter((h) => h && typeof h.name === "string" && typeof h.value === "string") : [];
       }
       rec.serverCount = servers.length;
+      rec.headers = !http ? "none" : Array.isArray(http.headers) ? "array" : "absent";
+      rec.headerCount = http && Array.isArray(http.headers) ? http.headers.length : null;
+      rec.sessionId = typeof params.sessionId === "string" ? params.sessionId : null;
       const over = params._meta && params._meta.systemPromptOverride;
       rec.overrideChars = typeof over === "string" ? over.length : 0;
+      if (typeof over === "string") {
+        rec.overrideHasDepth = over.includes("Fill in every field");
+        rec.overrideHasMain = over.includes("Follow your own agent's steps");
+        rec.overrideHasGrok = over.includes("gilb__read_record");
+        rec.overrideHasChat = over.includes("Use only the gilb tools");
+      }
     }
     log(rec);
     await handle(msg);
