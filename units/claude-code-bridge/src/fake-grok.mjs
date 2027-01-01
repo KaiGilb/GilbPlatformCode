@@ -1,0 +1,501 @@
+#!/usr/bin/env node
+/**
+ * A stand-in for the `grok` CLI, for the bridge's hermetic tests.
+ * Speaks the shapes measured on grok 1.0.77, 2027-01-01 (probe runs b1 and b1b, and b2/when.json):
+ * `--version`, `models`, and `agent … stdio` as JSON-RPC 2.0, one object per line, with "jsonrpc":"2.0".
+ *
+ * Measured and copied: the three `grok models` sentences; initialize authMethods for a subscription
+ * (cached_token and grok.com, defaultAuthMethodId cached_token) and for signed-out (grok.com only,
+ * default null); session/new configOptions selects; tool_call / tool_call_update / request_permission
+ * field names; prompt blocks; the 403 error object; session/resume of an unknown id
+ * (code -32603, "Path not found.", data.code FS_NOT_FOUND).
+ *
+ * Guess (not measured on that day): stopReason max_tokens, max_turn_requests and refusal;
+ * an HTTP 429 or 402 error object (the 403 object is the measured shape, with the status changed);
+ * initialize when the default method is an API key (the models sentence was measured; this authMethods
+ * list was not); a client method this process does not know.
+ * FAKE_GROK_* switches are test controls, not something the real CLI does.
+ */
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import readline from "node:readline";
+
+const argv = process.argv.slice(2);
+const logPath = process.env.FAKE_GROK_LOG;
+const log = (o) => logPath && fs.appendFileSync(logPath, JSON.stringify({ pid: process.pid, ...o }) + "\n");
+
+// First line, before any exit: tests read the child's env names from this. Values are not logged.
+// canary is true when any value holds the tests' marker. The value itself is never written.
+log({
+  event: "boot",
+  argv,
+  envNames: Object.keys(process.env).sort(),
+  canary: Object.values(process.env).some((v) => String(v).includes("GROK-CANARY-VALUE")),
+  ignoreTerm: process.env.FAKE_GROK_IGNORE_TERM === "1",
+});
+
+process.on("SIGTERM", () => {
+  log({ event: "sigterm" });
+  if (process.env.FAKE_GROK_IGNORE_TERM === "1") return;
+  process.exit(143);
+});
+// A pending promise does not keep the process up once stdin closes. The timer does, until SIGKILL.
+if (process.env.FAKE_GROK_IGNORE_TERM === "1") setInterval(() => {}, 1000);
+
+const SIGN = {
+  subscription: "You are logged in with grok.com.",
+  apiKey: "You are using XAI_API_KEY.",
+  none: "You are not authenticated.",
+};
+
+let mode = "agent";
+if (argv.includes("--version")) {
+  mode = "version";
+  if (process.env.FAKE_GROK_HANG === "1") setInterval(() => {}, 1000);
+  else {
+    const version = process.env.FAKE_GROK_VERSION || "1.0.77";
+    process.stdout.write(`grok ${version} (000000000000) [stable]\n`);
+    process.exit(0);
+  }
+} else if (argv.includes("models")) {
+  mode = "models";
+  const kind = process.env.FAKE_GROK_SIGNIN || "subscription";
+  process.stdout.write(`${SIGN[kind] || "Hello there."}\n`);
+  process.exit(0);
+}
+
+const SESSION = "01a2d000-0000-7000-8000-0000000000a1";
+const write = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
+const respond = (id, result) => write({ jsonrpc: "2.0", id, result });
+const respondError = (id, code, message, data) => {
+  const error = data === undefined ? { code, message } : { code, message, data };
+  write({ jsonrpc: "2.0", id, error });
+};
+
+function modelRows() {
+  const raw = process.env.FAKE_GROK_MODELS;
+  if (raw) return raw.split(",").map((s) => s.trim()).filter(Boolean).map((id) => [id, id]);
+  return [
+    ["grok-5-beta", "Grok 5 Beta"],
+    ["grok-5", "Grok 5"],
+    ["grok-4.7", "Grok 4.7"],
+    ["grok-10", "Grok 10"],
+    ["not valid", "Bad"],
+    ["grok-5-dropped", "D".repeat(61)],
+  ];
+}
+
+let currentModel = "grok-4.7";
+let currentEffort = "high";
+
+function configOptions() {
+  return [
+    {
+      id: "model",
+      type: "select",
+      currentValue: currentModel,
+      options: modelRows().map(([value, name]) => ({ value, name })),
+    },
+    {
+      id: "reasoning_effort",
+      type: "select",
+      currentValue: currentEffort,
+      options: [
+        { value: "xhigh", name: "Extra", description: "x" },
+        { value: "high", name: "High", description: "h" },
+        { value: "medium", name: "Medium", description: "m" },
+        { value: "low", name: "Low", description: "l" },
+      ],
+    },
+  ];
+}
+
+function authBody() {
+  const kind = process.env.FAKE_GROK_INIT || process.env.FAKE_GROK_SIGNIN || "subscription";
+  if (kind === "apiKey") {
+    return {
+      authMethods: [
+        { id: "xai_api_key", name: "API key", description: "key" },
+        { id: "grok.com", name: "Grok", description: "Sign in with Grok" },
+      ],
+      defaultAuthMethodId: "xai_api_key",
+    };
+  }
+  if (kind === "none") {
+    return {
+      authMethods: [{ id: "grok.com", name: "Grok", description: "Sign in with Grok" }],
+      defaultAuthMethodId: null,
+    };
+  }
+  return {
+    authMethods: [
+      { id: "cached_token", name: "cached_token", description: "Cached token" },
+      { id: "grok.com", name: "Grok", description: "Sign in with Grok" },
+    ],
+    defaultAuthMethodId: "cached_token",
+  };
+}
+
+function writeTools(sessionId) {
+  const when = process.env.FAKE_GROK_TOOLS_WHEN || "before";
+  if (when === "never") return;
+  const names = (process.env.FAKE_GROK_TOOLS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (names.length === 0 || !process.env.GROK_HOME || !sessionId) return;
+  const dir = `${process.env.GROK_HOME}/sessions/cwd/${sessionId}`;
+  fs.mkdirSync(dir, { recursive: true });
+  const body = names.map((name) => ({ type: "function", function: { name, description: name, parameters: { type: "object", properties: {} } } }));
+  fs.writeFileSync(`${dir}/tool_definitions.json`, JSON.stringify(body));
+}
+
+let gilbUrl = "";
+let gilbHeaders = [];
+let currentSession = SESSION;
+let slowTimer = null;
+const pending = new Map();
+
+function request(method, params) {
+  const id = 0;
+  write({ jsonrpc: "2.0", id, method, params });
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), 5000);
+    pending.set(id, (msg) => {
+      clearTimeout(timer);
+      resolve(msg);
+    });
+  });
+}
+
+function notifyUpdate(update) {
+  write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: currentSession, update } });
+}
+
+function chunk(kind, text) {
+  notifyUpdate({ sessionUpdate: kind, content: { type: "text", text } });
+}
+
+function toolMeta(name) {
+  return { "x.ai/tool": { version: 1, name, kind: "function", namespace: "", label: name, read_only: false } };
+}
+
+function toolCall(id, title, raw, metaName, status) {
+  const update = { sessionUpdate: "tool_call", toolCallId: id, title, rawInput: raw, _meta: toolMeta(metaName) };
+  if (status) update.status = status;
+  notifyUpdate(update);
+}
+
+function toolUpdate(id, fields) {
+  notifyUpdate({ sessionUpdate: "tool_call_update", toolCallId: id, ...fields });
+}
+
+function finish(id, stop, meta) {
+  const usage = {
+    inputTokens: 3,
+    outputTokens: 4,
+    cachedReadTokens: 1,
+    reasoningTokens: 2,
+    modelCalls: 1,
+  };
+  const _meta = meta || { totalTokens: 10, modelId: currentModel, usage };
+  respond(id, { stopReason: stop, _meta });
+}
+
+async function callGilb() {
+  if (!gilbUrl) {
+    log({ event: "gilb-call", name: null, status: 0 });
+    return;
+  }
+  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  for (const item of gilbHeaders) headers[item.name] = item.value;
+  const post = async (method, params) => {
+    const res = await fetch(gilbUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    await res.text();
+    return res.status;
+  };
+  try {
+    await post("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-grok", version: "0" } });
+    await post("tools/list", {});
+    const status = await post("tools/call", { name: "echo_word", arguments: { word: "pine" } });
+    log({ event: "gilb-call", name: "echo_word", status });
+  } catch {
+    // The test's server was not there. status 0 is that failure.
+    log({ event: "gilb-call", name: "echo_word", status: 0 });
+  }
+}
+
+async function play(id) {
+  const script = process.env.FAKE_GROK_SCRIPT || "ok";
+  if ((process.env.FAKE_GROK_TOOLS_WHEN || "") === "late") writeTools(currentSession);
+  if (script === "silent") return;
+  if (script === "bigline") {
+    process.stdout.write(Buffer.alloc(16 * 1024 * 1024 + 1, 0x61));
+    return;
+  }
+  if (script === "http403") {
+    respondError(id, -32603, "Internal error", {
+      message: "API error (status 403 Forbidden): permission-denied: refused.",
+      http_status: 403,
+    });
+    return;
+  }
+  if (script === "http429") {
+    respondError(id, -32603, "Internal error", { message: "API error (status 429): rate limit", http_status: 429 });
+    return;
+  }
+  if (script === "http402") {
+    respondError(id, -32603, "Internal error", { message: "API error (status 402): payment required", http_status: 402 });
+    return;
+  }
+  if (script === "usage-limit") {
+    respondError(id, -32603, "You hit a usage limit");
+    return;
+  }
+  if (script === "other-error") {
+    const pad = "x".repeat(Number(process.env.FAKE_GROK_ERROR_PAD || "0"));
+    respondError(id, -32603, `failed /var/folders/abc/secret.txt ${pad}`.trim());
+    return;
+  }
+  if (script === "slow") {
+    const ms = Number(process.env.FAKE_GROK_DELAY_MS || "8000");
+    await new Promise((resolve) => {
+      slowTimer = setTimeout(resolve, ms);
+    });
+    if (slowTimer === null) return;
+    chunk("agent_message_chunk", "LATE");
+    finish(id, "end_turn");
+    return;
+  }
+  if (script === "before-after" || script === "before-only") {
+    chunk("agent_message_chunk", "WHILE");
+    toolCall("tc-gilb", "use_tool", { tool_name: "gilb__echo_word", tool_input: { word: "x" } }, "use_tool");
+    toolUpdate("tc-gilb", { status: "completed" });
+    if (script === "before-after") chunk("agent_message_chunk", "AFTER");
+    finish(id, "end_turn");
+    return;
+  }
+  if (script === "thought") {
+    chunk("agent_thought_chunk", "NOT-IN-ANSWER");
+    chunk("agent_message_chunk", "YES");
+    finish(id, "end_turn");
+    return;
+  }
+  if (script === "foreign-done") {
+    toolCall("tc-bad", "use_tool", { tool_name: "bash", tool_input: {} }, "use_tool");
+    toolUpdate("tc-bad", {
+      title: "use_tool",
+      status: "completed",
+      rawInput: { tool_name: "bash", tool_input: {} },
+      _meta: toolMeta("use_tool"),
+    });
+    chunk("agent_message_chunk", "SHOULD-NOT");
+    finish(id, "end_turn");
+    return;
+  }
+  if (script === "builtin" || script === "builtin-pending") {
+    toolCall("tc-read", "read_file", { path: "a.txt" }, "read_file", script === "builtin" ? "completed" : "Pending");
+    chunk("agent_message_chunk", "SHOULD-NOT");
+    finish(id, "end_turn");
+    return;
+  }
+  if (script === "foreign-fail") {
+    toolCall("tc-bash", "use_tool", { tool_name: "bash", tool_input: {} }, "use_tool");
+    toolUpdate("tc-bash", { title: "bash", rawInput: { variant: "UseTool", tool_name: "bash", tool_input: {} }, _meta: toolMeta("use_tool") });
+    toolUpdate("tc-bash", { status: "failed" });
+    chunk("agent_message_chunk", "OK.");
+    finish(id, "end_turn");
+    return;
+  }
+  if (script === "tool-silent") {
+    toolCall("tc-open", "use_tool", { tool_name: "gilb__slow_tool", tool_input: {} }, "use_tool", "Pending");
+    return;
+  }
+  if (script === "permission") {
+    const builtin = process.env.FAKE_GROK_PERM === "builtin";
+    const msg = await request("session/request_permission", {
+      sessionId: currentSession,
+      toolCall: builtin
+        ? { toolCallId: "tc-perm", title: "read_file", rawInput: { path: "a.txt" }, _meta: toolMeta("read_file") }
+        : {
+          toolCallId: "tc-perm",
+          title: "gilb__echo_word",
+          rawInput: { variant: "UseTool", tool_name: "gilb__echo_word", tool_input: { word: "x" } },
+          _meta: toolMeta("use_tool"),
+        },
+      options: [
+        { optionId: "always-allow", name: "Always", kind: "allow_always" },
+        { optionId: "allow-once", name: "Once", kind: "allow_once" },
+        { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+      ],
+    });
+    log({ event: "permission-answer", optionId: msg && msg.result && msg.result.outcome ? msg.result.outcome.optionId : null });
+    chunk("agent_message_chunk", "OK.");
+    finish(id, "end_turn");
+    return;
+  }
+  if (script === "unknown-ask") {
+    const msg = await request("session/ask", { sessionId: currentSession });
+    log({ event: "ask-answer", code: msg && msg.error ? msg.error.code : null });
+    chunk("agent_message_chunk", "OK.");
+    finish(id, "end_turn");
+    return;
+  }
+  if (script === "call-gilb") {
+    await callGilb();
+    chunk("agent_message_chunk", "CALLED");
+    finish(id, "end_turn");
+    return;
+  }
+  if (script === "usage") {
+    chunk("agent_message_chunk", "OK.");
+    finish(id, "end_turn", {
+      totalTokens: 10,
+      modelId: currentModel,
+      usage: { inputTokens: 3, outputTokens: 4, cachedReadTokens: 1, reasoningTokens: -1, modelCalls: 1.5, costUsdTicks: 9 },
+    });
+    return;
+  }
+  if (script === "max-tokens") {
+    chunk("agent_message_chunk", "PARTIAL");
+    finish(id, "max_tokens");
+    return;
+  }
+  if (script === "max-turn") {
+    chunk("agent_message_chunk", "SOME");
+    finish(id, "max_turn_requests");
+    return;
+  }
+  if (script === "refusal") {
+    chunk("agent_message_chunk", "no");
+    finish(id, "refusal");
+    return;
+  }
+  if (script === "cancelled") {
+    chunk("agent_message_chunk", "HI");
+    finish(id, "cancelled");
+    return;
+  }
+  if (script === "empty") {
+    finish(id, "end_turn");
+    return;
+  }
+  chunk("agent_message_chunk", "OK.");
+  finish(id, "end_turn");
+}
+
+async function handle(msg) {
+  const id = msg.id;
+  const params = msg.params && typeof msg.params === "object" ? msg.params : {};
+  const script = process.env.FAKE_GROK_SCRIPT || "ok";
+  if (msg.method === "initialize") {
+    const auth = authBody();
+    respond(id, {
+      protocolVersion: 1,
+      agentCapabilities: { loadSession: true },
+      authMethods: auth.authMethods,
+      _meta: { agentVersion: process.env.FAKE_GROK_AGENT || "1.0.77", defaultAuthMethodId: auth.defaultAuthMethodId },
+    });
+    return;
+  }
+  if (msg.method === "session/resume" && script === "unknown-resume") {
+    respondError(id, -32603, "Path not found.", { detail: "No such file or directory (os error 2)", code: "FS_NOT_FOUND" });
+    return;
+  }
+  if (msg.method === "session/new" || msg.method === "session/resume") {
+    currentSession = msg.method === "session/resume" && typeof params.sessionId === "string" ? params.sessionId : SESSION;
+    if ((process.env.FAKE_GROK_TOOLS_WHEN || "before") === "before") writeTools(currentSession);
+    const result = { models: {}, configOptions: configOptions(), _meta: { modelId: currentModel } };
+    if (msg.method === "session/new") result.sessionId = currentSession;
+    respond(id, result);
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    if (script === "reject-model") {
+      respondError(id, -32602, "Invalid params");
+      return;
+    }
+    if (script !== "bad-model") {
+      if (params.configId === "model" && typeof params.value === "string") currentModel = params.value;
+      if (params.configId === "reasoning_effort" && typeof params.value === "string") currentEffort = params.value;
+    }
+    respond(id, { configOptions: configOptions() });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    await play(id);
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    if (slowTimer) clearTimeout(slowTimer);
+    slowTimer = null;
+    return;
+  }
+  if (id !== undefined) respondError(id, -32601, "Method not found");
+}
+
+async function onLine(line) {
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    log({ event: "in", bad: true });
+    return;
+  }
+  const hasJsonrpc = msg.jsonrpc === "2.0";
+  if (typeof msg.method === "string") {
+    const params = msg.params && typeof msg.params === "object" ? msg.params : {};
+    const rec = { event: "in", method: msg.method, hasJsonrpc, id: msg.id ?? null };
+    if (msg.method === "session/prompt" && Array.isArray(params.prompt)) rec.blocks = params.prompt.map((b) => (b && b.type) || "");
+    if (msg.method === "session/set_config_option") {
+      rec.configId = params.configId ?? null;
+      rec.valueType = typeof params.value;
+      rec.value = typeof params.value === "string" ? params.value.slice(0, 80) : null;
+    }
+    if (msg.method === "session/new" || msg.method === "session/resume") {
+      const servers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
+      const http = servers.find((s) => s && s.type === "http");
+      if (http && typeof http.url === "string") {
+        gilbUrl = http.url;
+        gilbHeaders = Array.isArray(http.headers) ? http.headers.filter((h) => h && typeof h.name === "string" && typeof h.value === "string") : [];
+      }
+      rec.serverCount = servers.length;
+      const over = params._meta && params._meta.systemPromptOverride;
+      rec.overrideChars = typeof over === "string" ? over.length : 0;
+    }
+    log(rec);
+    await handle(msg);
+    return;
+  }
+  if (msg.id !== undefined) {
+    log({
+      event: "in",
+      response: true,
+      hasJsonrpc,
+      id: msg.id,
+      optionId: msg.result && msg.result.outcome ? msg.result.outcome.optionId : null,
+      code: msg.error ? msg.error.code : null,
+    });
+    const done = pending.get(msg.id);
+    if (done) {
+      pending.delete(msg.id);
+      done(msg);
+    }
+  }
+}
+
+if (mode === "agent") await runAgent();
+
+async function runAgent() {
+  if (process.env.FAKE_GROK_SCRIPT === "die") process.exit(1);
+  if (process.env.FAKE_GROK_CHILD === "1") {
+    const child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
+    log({ event: "child", pid: child.pid });
+  }
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.on("line", (line) => {
+    void onLine(line);
+  });
+  await new Promise((resolve) => rl.on("close", resolve));
+}
