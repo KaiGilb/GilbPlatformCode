@@ -84,14 +84,20 @@ const GROK_ENV_SET_FALSE = [
 export const GROK_PROFILE = "---\nname: gilb\ndescription: Isolated gilb agent\ntools: search_tool, use_tool\n---\n\n";
 
 /**
- * Two layers. `[permission] deny` stopped Bash, Read, Edit, Write, Grep, WebFetch and WebSearch even when those tools were offered
- * (measured, G4 way iv). Memory off is the second layer (measured, H2: either flag, or both, left no memory-v2 directory).
+ * Two layers. `[permission] deny` stopped Bash, Edit, Write, Grep, WebFetch and WebSearch even when those tools were offered
+ * (measured, G4 way iv). A bare "Read" also denies search_tool (measured, grok 1.0.77: "deny rule on read"), so Read is two
+ * path rules. "Read(/**)" refuses a file read, including use_tool's tool_input_file and file. "Read(~/**)" covers a path
+ * written with a leading ~/. , which grok matches as that spelling and not as the home folder. "Read(**)" would blank a
+ * pathless search, so it is not used. The other six names do not stop search_tool or a gilb tool (measured, one turn with
+ * all six and no Read rule: search_tool answered and a gilb tool ran).
+ * Memory off is the second layer (measured, H2: either flag, or both, left no memory-v2 directory).
  * Telemetry, trace upload and auto-update are off so a private home does not phone home or rewrite itself.
  */
 export const GROK_CONFIG = `[permission]
 deny = [
   "Bash",
-  "Read",
+  "Read(/**)",
+  "Read(~/**)",
   "Edit",
   "Write",
   "Grep",
@@ -689,10 +695,15 @@ export interface GrokToolDecision {
   name?: string;
 }
 
+function hasOwn(row: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(row, key);
+}
+
 /**
  * A `tool_call` or `tool_call_update`. Allowed: search_tool; use_tool of a `gilb__` tool; use_tool of any other name
  * only while it has not completed (measured: Grok itself then fails it with "is not a valid MCP tool name"); an update
  * with no name whose toolCallId was already allowed. `allowedIds` is that set for this turn. One update does not carry the history.
+ * A use_tool whose rawInput itself has `tool_input_file` or `file` is refused at once, completed or not, and whatever name it carries.
  */
 export function grokToolAllowed(update: unknown, allowedIds?: ReadonlySet<string>): GrokToolDecision {
   const row = isRecord(update) ? update : null;
@@ -701,9 +712,13 @@ export function grokToolAllowed(update: unknown, allowedIds?: ReadonlySet<string
   const meta = metaToolName(row);
   const title = typeof row.title === "string" ? row.title : "";
   const called = calledName(row);
+  const use = isUseTool(row);
+  const raw = isRecord(row.rawInput) ? row.rawInput : null;
+  if (use && raw && (hasOwn(raw, "tool_input_file") || hasOwn(raw, "file"))) {
+    return { ok: false, id, name: (called || "use_tool").slice(0, NAME_MAX) };
+  }
   const search = meta === "search_tool" || title === "search_tool" || called === "search_tool";
   if (search) return { ok: true, id };
-  const use = isUseTool(row);
   if (use && called.startsWith("gilb__")) return { ok: true, id };
   if (use && called && !called.startsWith("gilb__")) {
     if (!completed(row)) return { ok: true, id };

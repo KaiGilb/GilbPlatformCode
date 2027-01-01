@@ -11,6 +11,9 @@
  * (code -32603, "Path not found.", data.code FS_NOT_FOUND); an http server with no headers
  * (code -32602, "Invalid params", data "data did not match any variant of untagged enum McpServer at line 1 column 121").
  * An empty headers list is accepted.
+ * A plain deny rule "Read" refuses search_tool before it runs, with the sentence
+ * "Tool `search_tool` was not executed: Denied by permission policy: deny rule on read".
+ * "Read(/**)" does not. That sentence and that difference are measured on grok 1.0.77, not a guess.
  *
  * Guess (not measured on that day): stopReason max_tokens, max_turn_requests and refusal;
  * an HTTP 429 or 402 error object (the 403 object is the measured shape, with the status changed);
@@ -20,7 +23,27 @@
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
+
+const SEARCH_DENIED = "Tool `search_tool` was not executed: Denied by permission policy: deny rule on read";
+
+/** True when this home's deny list has the exact rule "Read". "Read(/**)" does not count. Measured on grok 1.0.77. */
+function plainReadDeniesSearch() {
+  const home = process.env.GROK_HOME;
+  if (!home) return false;
+  let text = "";
+  try {
+    text = fs.readFileSync(path.join(home, "config.toml"), "utf8");
+  } catch {
+    return false;
+  }
+  const start = text.indexOf("deny = [");
+  if (start < 0) return false;
+  const end = text.indexOf("]", start);
+  const block = text.slice(start, end < 0 ? text.length : end);
+  return [...block.matchAll(/"([^"]+)"/g)].some((m) => m[1] === "Read");
+}
 
 const argv = process.argv.slice(2);
 const logPath = process.env.FAKE_GROK_LOG;
@@ -367,6 +390,27 @@ async function play(id) {
     finish(id, "end_turn");
     return;
   }
+  if (script === "search") {
+    if (plainReadDeniesSearch()) {
+      toolCall("tc-search", "search_tool", { query: "shelf" }, "search_tool", "failed");
+      chunk("agent_message_chunk", SEARCH_DENIED);
+      finish(id, "end_turn");
+      return;
+    }
+    toolCall("tc-search", "search_tool", { query: "shelf" }, "search_tool", "completed");
+    chunk("agent_message_chunk", "FOUND");
+    finish(id, "end_turn");
+    return;
+  }
+  if (script === "file-arg") {
+    const key = process.env.FAKE_GROK_FILE_KEY === "file" ? "file" : "tool_input_file";
+    const raw = { tool_name: "gilb__echo_word", [key]: "shopping-list.json" };
+    const status = process.env.FAKE_GROK_FILE_DONE === "1" ? "completed" : undefined;
+    toolCall("tc-file", "use_tool", raw, "use_tool", status);
+    chunk("agent_message_chunk", "SHOULD-NOT");
+    finish(id, "end_turn");
+    return;
+  }
   if (script === "foreign-done") {
     toolCall("tc-bad", "use_tool", { tool_name: "bash", tool_input: {} }, "use_tool");
     toolUpdate("tc-bad", {
@@ -571,6 +615,8 @@ async function onLine(line) {
         rec.overrideHasMain = over.includes("Follow your own agent's steps");
         rec.overrideHasGrok = over.includes("gilb__read_record");
         rec.overrideHasChat = over.includes("Use only the gilb tools");
+        rec.overrideHasList = over.includes("The gilb tools in this chat");
+        rec.overrideHasNamed = over.includes("gilb__run_named_role");
       }
     }
     log(rec);

@@ -247,6 +247,32 @@ it("allows search and gilb, and refuses a completed foreign name or a built-in",
   const long = "n".repeat(50);
   const cut = G.grokToolAllowed({ toolCallId: "z", title: "use_tool", status: "completed", rawInput: { tool_name: long }, _meta: { "x.ai/tool": { name: "use_tool" } } });
   expect(cut.name).toHaveLength(40);
+  const filePending = G.grokToolAllowed({
+    toolCallId: "f",
+    title: "use_tool",
+    rawInput: { tool_name: "gilb__echo_word", tool_input_file: "shopping-list.json" },
+    _meta: { "x.ai/tool": { name: "use_tool" } },
+  }, new Set(["f"]));
+  expect(filePending.ok).toBe(false);
+  expect(filePending.name).toBe("gilb__echo_word");
+  const fileDone = G.grokToolAllowed({
+    toolCallId: "f2",
+    title: "use_tool",
+    status: "completed",
+    rawInput: { file: "shopping-list.json" },
+    _meta: { "x.ai/tool": { name: "use_tool" } },
+  });
+  expect(fileDone.ok).toBe(false);
+  expect(fileDone.name).toBe("use_tool");
+  const inherited = Object.create({ file: "shopping-list.json" });
+  inherited.tool_name = "gilb__echo_word";
+  const nested = G.grokToolAllowed({
+    toolCallId: "f3",
+    title: "use_tool",
+    rawInput: inherited,
+    _meta: { "x.ai/tool": { name: "use_tool" } },
+  });
+  expect(nested.ok).toBe(true);
 });
 
 it("builds an auth path and never needs the file to exist", () => {
@@ -301,7 +327,7 @@ it("writes the profile and the deny list, and refuses a link", () => {
   expect(G.GROK_CONFIG).toContain('"Bash"');
   expect(G.GROK_CONFIG).toContain('"WebSearch"');
   expect(G.GROK_CONFIG).not.toContain("gilb__");
-  expect(fs.statSync(home).mode & 0o777).toBe(0o700);
+  if (process.platform !== "win32") expect(fs.statSync(home).mode & 0o777).toBe(0o700);
   const real = path.join(dir, "real");
   const link = path.join(dir, "link");
   fs.mkdirSync(real);
@@ -511,6 +537,35 @@ itPosix("a version with no tool file logs one line and continues", async () => {
   const ran = await turn({ FAKE_GROK_TOOLS_WHEN: "never" });
   expect(ran.result.answer).toBe("OK.");
   expect(ran.lines.filter((line) => line.includes("tools file absent"))).toHaveLength(1);
+});
+
+itPosix("a plain Read deny refuses search_tool, and a path rule does not", async () => {
+  const deniedText = "Tool `search_tool` was not executed: Denied by permission policy: deny rule on read";
+  const ctx = setup({ FAKE_GROK_SCRIPT: "search" });
+  const cfg = path.join(ctx.home, "config.toml");
+  const written = fs.readFileSync(cfg, "utf8");
+  expect(written).toContain('"Read(/**)"');
+  expect(written).not.toMatch(/"Read"/);
+  fs.writeFileSync(cfg, written.replace('  "Read(/**)",\n  "Read(~/**)",\n', '  "Read",\n'));
+  const bag = inputOf(ctx);
+  const denied = await G.runGrokTurn(bag.input);
+  const pid = bag.pidOf();
+  if (pid) expect(alive(pid), "child still running").toBe(false);
+  expect(denied.answer).toBe(deniedText);
+  expect(denied.error).toBeUndefined();
+  const allowed = await turn({ FAKE_GROK_SCRIPT: "search" });
+  expect(allowed.result.answer).toBe("FOUND");
+  expect(allowed.result.error).toBeUndefined();
+});
+
+itPosix("a use_tool that reads its arguments from a file is stopped", async () => {
+  for (const [key, done] of [["tool_input_file", "0"], ["file", "1"]]) {
+    const ran = await turn({ FAKE_GROK_SCRIPT: "file-arg", FAKE_GROK_FILE_KEY: key, FAKE_GROK_FILE_DONE: done });
+    expect(ran.result.error).toBe(G.GROK_GUARD_MSG);
+    expect(ran.result.bridgeRefused).toBe(true);
+    expect(ran.result.answer).toBeUndefined();
+    expect(ran.lines.some((line) => line.startsWith("grok guard name="))).toBe(true);
+  }
 });
 
 itPosix("a foreign tool that completes is stopped, and a failed one is not", async () => {

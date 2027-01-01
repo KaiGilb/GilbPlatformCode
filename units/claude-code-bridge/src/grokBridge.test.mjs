@@ -10,7 +10,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createBridge, CROSS_CODER_UNKNOWN, DEFAULT_LABEL, GROK_CHAT_ONLY, GROK_EFFORTS, parseCli, serviceInstall } from "./bridge.ts";
+import { createBridge, CROSS_CODER_UNKNOWN, DEFAULT_LABEL, GROK_CHAT_ONLY, GROK_EFFORTS, grokToolListSentence, parseCli, serviceInstall } from "./bridge.ts";
 import {
   GROK_APIKEY_MSG,
   GROK_MODEL_MSG,
@@ -36,6 +36,20 @@ const SESSION = "01a2d000-0000-7000-8000-0000000000a1";
 const RESEARCH = "Research is not available in this chat.";
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32, 7)]).toString("base64");
 const tool = (name) => ({ name, description: name, inputSchema: { type: "object", properties: {} } });
+
+it("names this chat's gilb tools, and stops the list at 80", () => {
+  expect(grokToolListSentence([])).toBe("");
+  expect(grokToolListSentence(["a", "b"])).toBe("\nThe gilb tools in this chat: gilb__a, gilb__b");
+  const eighty = Array.from({ length: 80 }, (_, i) => `t${i}`);
+  const full = grokToolListSentence(eighty);
+  expect(full.startsWith("\nThe gilb tools in this chat: gilb__t0, ")).toBe(true);
+  expect(full.endsWith("gilb__t79")).toBe(true);
+  expect(full.includes("and more")).toBe(false);
+  const more = grokToolListSentence([...eighty, "t80"]);
+  expect(more.endsWith(", and more: use search_tool")).toBe(true);
+  expect(more.includes("gilb__t79")).toBe(true);
+  expect(more.includes("gilb__t80")).toBe(false);
+});
 
 let dir;
 let state;
@@ -375,8 +389,8 @@ describe("Grok on the bridge", () => {
     const text = rows().filter((r) => (r.method === "session/new" || r.method === "session/resume") && r.overrideChars > 0);
     const main = text.find((r) => r.overrideHasMain === true);
     const nested = text.find((r) => r.overrideHasDepth === true);
-    expect(main).toMatchObject({ overrideHasGrok: true, overrideHasChat: true, overrideHasDepth: false });
-    expect(nested).toMatchObject({ overrideHasGrok: true, overrideHasChat: true, overrideHasMain: false });
+    expect(main).toMatchObject({ overrideHasGrok: true, overrideHasChat: true, overrideHasDepth: false, overrideHasList: true, overrideHasNamed: true });
+    expect(nested).toMatchObject({ overrideHasGrok: true, overrideHasChat: true, overrideHasMain: false, overrideHasList: false, overrideHasNamed: false });
     expect(rows().some((r) => r.method === "session/new" && r.overrideChars === 0)).toBe(true);
   });
 

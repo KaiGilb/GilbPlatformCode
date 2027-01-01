@@ -7089,14 +7089,20 @@ const GROK_ENV_SET_FALSE = [
 /** The two-tool profile of batch 1b. An empty body: the system text goes in session/new `_meta.systemPromptOverride` (way b). */
 const GROK_PROFILE = "---\nname: gilb\ndescription: Isolated gilb agent\ntools: search_tool, use_tool\n---\n\n";
 /**
- * Two layers. `[permission] deny` stopped Bash, Read, Edit, Write, Grep, WebFetch and WebSearch even when those tools were offered
- * (measured, G4 way iv). Memory off is the second layer (measured, H2: either flag, or both, left no memory-v2 directory).
+ * Two layers. `[permission] deny` stopped Bash, Edit, Write, Grep, WebFetch and WebSearch even when those tools were offered
+ * (measured, G4 way iv). A bare "Read" also denies search_tool (measured, grok 1.0.77: "deny rule on read"), so Read is two
+ * path rules. "Read(/**)" refuses a file read, including use_tool's tool_input_file and file. "Read(~/**)" covers a path
+ * written with a leading ~/. , which grok matches as that spelling and not as the home folder. "Read(**)" would blank a
+ * pathless search, so it is not used. The other six names do not stop search_tool or a gilb tool (measured, one turn with
+ * all six and no Read rule: search_tool answered and a gilb tool ran).
+ * Memory off is the second layer (measured, H2: either flag, or both, left no memory-v2 directory).
  * Telemetry, trace upload and auto-update are off so a private home does not phone home or rewrite itself.
  */
 const GROK_CONFIG = `[permission]
 deny = [
   "Bash",
-  "Read",
+  "Read(/**)",
+  "Read(~/**)",
   "Edit",
   "Write",
   "Grep",
@@ -7589,10 +7595,14 @@ function completed(update) {
 function toolOver(update) {
     return statusIs(update, "completed") || statusIs(update, "failed");
 }
+function hasOwn(row, key) {
+    return Object.prototype.hasOwnProperty.call(row, key);
+}
 /**
  * A `tool_call` or `tool_call_update`. Allowed: search_tool; use_tool of a `gilb__` tool; use_tool of any other name
  * only while it has not completed (measured: Grok itself then fails it with "is not a valid MCP tool name"); an update
  * with no name whose toolCallId was already allowed. `allowedIds` is that set for this turn. One update does not carry the history.
+ * A use_tool whose rawInput itself has `tool_input_file` or `file` is refused at once, completed or not, and whatever name it carries.
  */
 function grokToolAllowed(update, allowedIds) {
     const row = isRecord(update) ? update : null;
@@ -7602,10 +7612,14 @@ function grokToolAllowed(update, allowedIds) {
     const meta = metaToolName(row);
     const title = typeof row.title === "string" ? row.title : "";
     const called = calledName(row);
+    const use = isUseTool(row);
+    const raw = isRecord(row.rawInput) ? row.rawInput : null;
+    if (use && raw && (hasOwn(raw, "tool_input_file") || hasOwn(raw, "file"))) {
+        return { ok: false, id, name: (called || "use_tool").slice(0, NAME_MAX) };
+    }
     const search = meta === "search_tool" || title === "search_tool" || called === "search_tool";
     if (search)
         return { ok: true, id };
-    const use = isUseTool(row);
     if (use && called.startsWith("gilb__"))
         return { ok: true, id };
     if (use && called && !called.startsWith("gilb__")) {
@@ -19826,6 +19840,14 @@ export const CODEX_MAIN_HANDOFF_SENTENCE = "Follow your own agent's steps in the
 export const CODEX_AGENT_DEPTH_SENTENCE = "Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line, keeping its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, as your standards allow.";
 /** After the Codex chat sentences. How a Grok turn reaches a gilb tool. */
 export const GROK_TOOL_SENTENCE = "You reach every gilb tool through use_tool: its name is gilb__ and then the tool's name, for example gilb__read_record. When you do not know a tool's arguments, look it up once with search_tool. Ask for several lookups in one step when you can.";
+/** The names of this chat's gilb tools, after {@link GROK_TOOL_SENTENCE}. Empty when the turn has none. Past 80, the first 80 and a pointer to search_tool. */
+export function grokToolListSentence(names) {
+    if (names.length === 0)
+        return "";
+    const shown = names.slice(0, 80).map((name) => `gilb__${name}`);
+    const more = names.length > 80 ? ", and more: use search_tool" : "";
+    return `\nThe gilb tools in this chat: ${shown.join(", ")}${more}`;
+}
 /** HTTP 400 when a Grok turn asks for code, a coding hand-off, or any helper. */
 export const GROK_CHAT_ONLY = "Grok answers in chat only for now. For code in your folder, use Claude Code or Codex.";
 /** Hello and a turn, when the private folder cannot be made. */
@@ -20779,9 +20801,9 @@ function rpcMessage(error) {
     const message = asRecord(error)?.message;
     return typeof message === "string" && message.trim() ? codexNoPaths(message.slice(0, 300)) : "the request failed";
 }
-/** The page's system text, the Codex chat sentences, then Grok's own sentence about gilb tools. */
-function grokSystemText(system, mainTurn, handOffTurn) {
-    return `${codexDeveloperInstructions(system, {}, false, mainTurn, handOffTurn)}\n\n${GROK_TOOL_SENTENCE}`;
+/** The page's system text, the Codex chat sentences, then Grok's own sentence about gilb tools, then this chat's tool names. */
+function grokSystemText(system, mainTurn, handOffTurn, toolNames = []) {
+    return `${codexDeveloperInstructions(system, {}, false, mainTurn, handOffTurn)}\n\n${GROK_TOOL_SENTENCE}${grokToolListSentence(toolNames)}`;
 }
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
 function codexDeveloperInstructions(system, helpers = {}, codeTurn = false, mainTurn = false, handOffTurn = false, code = { preview: "", noProject: false }) {
@@ -24699,7 +24721,7 @@ export function createBridge(opts = {}) {
         const codex = turn.engine === "codex";
         const grok = turn.engine === "grok";
         // The dump and the log get a placeholder where the text sent has the folder's full path; sysLen stays the length of what is sent.
-        const textWith = (preview) => grok ? grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web) : codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+        const textWith = (preview) => grok ? grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web, turn.tools.map((t) => t.name)) : codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
         const text = textWith(previewFor(turn, "<project folder>"));
         const sentLen = textWith(previewFor(turn)).length;
         const instr = grok ? "grok-system" : codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
@@ -27876,7 +27898,7 @@ export function createBridge(opts = {}) {
         if (!made.ok)
             return { error: GROK_HOME_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true };
         const text = turn.images.length > 0 && !prompt.trim() ? IMAGE_DEFAULT_PROMPT : prompt;
-        const system = grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web);
+        const system = grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web, turn.tools.map((t) => t.name));
         const hold = { current: null };
         const resume = mode.resume && mode.sessionId ? mode.sessionId : "";
         const out = await runGrokTurn({

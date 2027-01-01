@@ -10172,6 +10172,13 @@ export const CODEX_MAIN_HANDOFF_SENTENCE = "Follow your own agent's steps in the
 export const CODEX_AGENT_DEPTH_SENTENCE = "Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line, keeping its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, as your standards allow.";
 /** After the Codex chat sentences. How a Grok turn reaches a gilb tool. */
 export const GROK_TOOL_SENTENCE = "You reach every gilb tool through use_tool: its name is gilb__ and then the tool's name, for example gilb__read_record. When you do not know a tool's arguments, look it up once with search_tool. Ask for several lookups in one step when you can.";
+/** The names of this chat's gilb tools, after {@link GROK_TOOL_SENTENCE}. Empty when the turn has none. Past 80, the first 80 and a pointer to search_tool. */
+export function grokToolListSentence(names: readonly string[]): string {
+  if (names.length === 0) return "";
+  const shown = names.slice(0, 80).map((name) => `gilb__${name}`);
+  const more = names.length > 80 ? ", and more: use search_tool" : "";
+  return `\nThe gilb tools in this chat: ${shown.join(", ")}${more}`;
+}
 /** HTTP 400 when a Grok turn asks for code, a coding hand-off, or any helper. */
 export const GROK_CHAT_ONLY = "Grok answers in chat only for now. For code in your folder, use Claude Code or Codex.";
 /** Hello and a turn, when the private folder cannot be made. */
@@ -11040,9 +11047,9 @@ function rpcMessage(error: unknown): string {
   return typeof message === "string" && message.trim() ? codexNoPaths(message.slice(0, 300)) : "the request failed";
 }
 
-/** The page's system text, the Codex chat sentences, then Grok's own sentence about gilb tools. */
-function grokSystemText(system: string, mainTurn: boolean, handOffTurn: boolean): string {
-  return `${codexDeveloperInstructions(system, {}, false, mainTurn, handOffTurn)}\n\n${GROK_TOOL_SENTENCE}`;
+/** The page's system text, the Codex chat sentences, then Grok's own sentence about gilb tools, then this chat's tool names. */
+function grokSystemText(system: string, mainTurn: boolean, handOffTurn: boolean, toolNames: readonly string[] = []): string {
+  return `${codexDeveloperInstructions(system, {}, false, mainTurn, handOffTurn)}\n\n${GROK_TOOL_SENTENCE}${grokToolListSentence(toolNames)}`;
 }
 
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
@@ -14601,7 +14608,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     const codex = turn.engine === "codex";
     const grok = turn.engine === "grok";
     // The dump and the log get a placeholder where the text sent has the folder's full path; sysLen stays the length of what is sent.
-    const textWith = (preview: string) => grok ? grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web) : codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+    const textWith = (preview: string) => grok ? grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web, turn.tools.map((t) => t.name)) : codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
     const text = textWith(previewFor(turn, "<project folder>"));
     const sentLen = textWith(previewFor(turn)).length;
     const instr = grok ? "grok-system" : codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
@@ -17297,7 +17304,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     const made = ensureGrokHome();
     if (!made.ok) return { error: GROK_HOME_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true };
     const text = turn.images.length > 0 && !prompt.trim() ? IMAGE_DEFAULT_PROMPT : prompt;
-    const system = grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web);
+    const system = grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web, turn.tools.map((t) => t.name));
     const hold: { current: { cancel(): void; sessionId: string | null; pid: number | null } | null } = { current: null };
     const resume = mode.resume && mode.sessionId ? mode.sessionId : "";
     const out = await runGrokTurn({
