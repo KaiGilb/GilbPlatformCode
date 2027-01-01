@@ -9,7 +9,7 @@ The Connect-Claude-Code view for an app: a button that walks the person through 
 React components and one stylesheet. View only: it shows the steps and calls a client the host built; it writes nothing itself.
 
 - `ClaudeCodeConnect` takes `client`, `commands`, `onConnected`, and optionally `onError` and `Button`. It opens on the instruction step with the commands to paste in Terminal and a Copy button for each, checks for a bridge on the person's computer, asks for the code, and calls `onConnected(readback)` once after the right code is typed and the secret is kept. The code field and Pair are always shown, whatever the bridge check said; when the check finds no bridge it also shows the start command and a Check again button that looks again without clearing what was typed.
-- Engines (0.2.0): `engine` is `"claude"` (the default; the screens stay as they are) or `"codex"` (see "Engines (0.2.0)"). Codex needs client 0.4.0.
+- Engines (0.2.0): `engine` is `"claude"` (the default; the screens stay as they are) or `"codex"` (see "Engines (0.2.0)"). Codex needs client 0.4.0. `engine` may also be `"grok"` (0.2.7; see "Engines (0.2.7)"). Grok needs client 0.6.7.
 - Copy and the first button (0.2.3): each Copy button says "Copied" only when the computer took the text, and goes back to "Copy" after two seconds; when the computer refuses the text, or has no clipboard, it stays "Copy" and a line beside it says "Not copied. Select the text and copy it yourself." The button into the code step reads "I've started it, enter code" (it had a dash).
 - On the Mac tab, section 1 starts with the supported browsers (`SUPPORTED_BROWSERS`: Chrome, Edge, Safari, Brave) and, if any, the ones that cannot connect yet (`NOT_YET_BROWSERS`: none now; an empty list drops the "cannot connect" sentence). Chrome and Edge pass directly (measured on a Mac, 2026-11-05); Safari works through the bridge window (below); Brave never asks the person, so in Brave the item shows a block of five numbered steps (`claude-code-brave-steps`, an ordered list under the heading "Brave: allow it once yourself. Brave does not ask.") ending "Go back to this tab. You can now pair."; in other browsers the item only adds "Brave needs one setting, shown here when you open this page in Brave." Linux and Windows show no supported-browsers item (Windows has its own browser sentence, below). In browsers other than Brave the Mac item also says the browser may ask to let the page use apps on this device, and to choose Allow (Brave sees only its steps block, which has its own `gcc-steps-list` class so the numbers show); the not-reachable hint in step 3 (Mac and Linux) repeats it and says what to do after Block.
 - Windows tab (0.1.10): replaces "Windows is not available yet". It opens with one line on where to get help (`claude-code-windows-early`), as ordinary text: "If something does not work, write to <supportEmail> and we will help." (a mailto link, `claude-code-windows-request`, when the host passes `supportEmail`; without it "ask us"; the unit names no host). Then sections 1 to 3 like the Mac tab, with the PowerShell commands from `commands.windows` (needs client 0.1.6): section 1 says to use Chrome (Edge and Brave are untried on Windows), how to open PowerShell, installing Claude Code for Windows from code.claude.com/docs/en/setup and `claude auth login`, Node.js 18 with the LTS Windows installer, and the Allow sentence; section 2 has Always On (`commands.windows.install`) and One Session (`commands.windows.start`); section 3 has `commands.windows.code`. "Terminal" reads "PowerShell" everywhere on this tab, including the not-reachable hint, which shows the Windows start command. Measured: unit tests and a real Chromium render (`scripts/check-windows-tab-browser.mjs`); the commands run on Windows in CI. People have it working on Windows (Kai, 2026-12-21).
@@ -53,6 +53,23 @@ After pairing, and at once when the page opens with `engine="codex"` and `client
 - Already paired at mount, until Codex is ready: steps 2 and 3 are replaced by "Your bridge is already paired. Finish step 1, then press Check again." (`codex-already-paired`).
 
 With `engine` `"claude"`, none of this runs.
+
+## Engines (0.2.7)
+
+`engine="grok"` follows the Codex screens, for the person's own Grok subscription. Node.js stays first, because the bridge needs it. The Grok item, on Mac and Linux (`{T}` is Terminal or terminal):
+
+- "**Grok** signed in with your Grok subscription. Install it once in {T}:"
+- a command `curl -fsSL https://x.ai/cli/install.sh | bash` (`grok-install`, copy label "Copy install command")
+- "Then sign in:"
+- a command `grok login` (`grok-login`, copy label "Copy sign-in command")
+- "Sign in with your Grok account. This app runs Grok only on your own Grok subscription, never on an API key." (`grok-signin-note`)
+- "This chat uses Grok from version 5." (`grok-version`)
+
+On Windows that item is only "Grok is not available in this chat on Windows yet." (`grok-windows`). The Node.js step stays.
+
+The billing line is "It is billed to your Grok subscription, and your turns stay on your computer." The Windows mail subject is "Grok on Windows". The "cannot connect" sentence, the Safari bridge-window sentence and the fallback "Grok could not connect." name Grok. Pass `engineName="Grok"` on `ClaudeCodeRelayButton`.
+
+Readiness follows Codex, with Grok's words. No `engines` array, and a list with no Grok entry (bridge 0.10.10 lists claude and codex only), are both "Your bridge is out of date. Update it to use Grok." Codex keeps its own sentence when its entry is missing. `checking` with no reason is "Checking Grok on your computer…"; otherwise the entry's `reason`. `onConnected` waits until the entry is ready.
 
 ## What this is not
 
@@ -123,4 +140,4 @@ const client = createClaudeCodeClient({ principal, platformOrigin, bridgeUrl: `h
 
 `KaiGilb/gilb-claude-code` at commit 3b032c0c (v0.2.0): `src/react/ClaudeCodeConnect.tsx`, `src/react/ClaudeCodeBadge.tsx`, `src/claude-code.css`, `src/react/ClaudeCodeConnect.test.tsx` and `test-setup.ts`. Only the import paths changed (the client now comes from its package); one test line passes `bridgeUrl`, which the client unit now requires of the host.
 - Linux tab (unreleased): it has Option Always On and Option One Session like the Mac (the same `commands.install` and `commands.code` lines run in a Linux shell). Section 1 adds the line `sudo apt-get install -y bubblewrap socat` (`SANDBOX_INSTALL_LINUX`, `claude-code-linux-sandbox-command`, its own Copy), because Claude Code's sandbox needs both programs for code chats; the bridge names the same line when they are missing.
-- One option on Mac and Windows (unreleased): part 2 shows only Option Always On, with a small button under it, "Always On did not install?" (`claude-code-rescue`). Pressing it shows the Option One Session card, and part 3 then also shows the One Session line. "Choose one option." and the One Session card are not in the normal view. The Linux tab keeps both options and has no rescue button. The same holds for `engine="codex"`.
+- One option on Mac and Windows (unreleased): part 2 shows only Option Always On, with a small button under it, "Always On did not install?" (`claude-code-rescue`). Pressing it shows the Option One Session card, and part 3 then also shows the One Session line. "Choose one option." and the One Session card are not in the normal view. The Linux tab keeps both options and has no rescue button. The same holds for `engine="codex"` and `engine="grok"`.

@@ -7,6 +7,8 @@ export const ONTOLOGY_WRITE_TOOLS: readonly string[] = ["mint_term", "mint_taxa"
 export const ONTOLOGY_CLAUDE_MODEL = "opus";
 /** Said, before anything is started, when Codex lists no Sol model. */
 export const ONTOLOGY_NO_SOL = "Ontology is written only with Codex's Sol model, and your Codex does not list one. Nothing was written.";
+/** Said, before the bridge is asked to start, when the turn is on Grok. Ontology is refused there, whatever the model. */
+export const ONTOLOGY_NOT_ON_GROK = "Ontology is written only on Claude Opus or the newest Codex model. Switch the engine for this job.";
 
 const SOL = /^gpt-(\d+(?:\.\d+)*)-sol$/;
 

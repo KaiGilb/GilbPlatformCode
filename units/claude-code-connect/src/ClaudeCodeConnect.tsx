@@ -170,25 +170,47 @@ export function isPairingCode(text: string): boolean {
   return PAIRING_CODE_ALPHABET.test(text.toUpperCase().replace(/[\s-]/g, ""));
 }
 
-/** An older bridge sends no `engines`, so Codex cannot be confirmed. */
-const CODEX_OUT_OF_DATE = "Your bridge is out of date. Update it to use Codex.";
-/** The hello has an `engines` array but no Codex entry the page can read (a model list it cannot parse). */
-const CODEX_UNREADABLE = "Codex sent a model list this page cannot read. Update GilbApp's page (reload it), and if it stays, tell us.";
-/** The hello's codex entry is still probing and gave no sentence of its own. */
-const CODEX_CHECKING = "Checking Codex on your computer…";
-
 /**
- * Reads the codex entry of a paired hello.
- * No `engines` array at all is an older bridge. An array with no usable Codex entry is a list the page cannot read.
- * Spec: Chat.CodexConnect.PagePart.Units — codex readiness.
+ * Codex and Grok share one readiness screen. The strings and test ids stay the ones each engine already shows.
+ * No `engines` array is an older bridge. For Codex, an array with no usable entry is a list the page cannot read.
+ * For Grok, a list with no grok entry uses the out-of-date sentence: bridge 0.10.10 lists claude and codex only.
+ * The client drops a grok entry it cannot read, so the page cannot tell that from a missing one; updating mends both.
  */
-function codexVerdict(info: { engines?: BridgeEngine[] }): { ready: true } | { ready: false; text: string } {
+const NAMED_ENGINE = {
+  codex: {
+    outOfDate: "Your bridge is out of date. Update it to use Codex.",
+    unreadable: "Codex sent a model list this page cannot read. Update GilbApp's page (reload it), and if it stays, tell us.",
+    checking: "Checking Codex on your computer…",
+    failed: "Codex could not connect.",
+    billing: "It is billed to your ChatGPT subscription, and your turns stay on your computer.",
+    mailSubject: "Codex%20on%20Windows",
+    name: "Codex",
+    stateId: "codex-state",
+    againId: "codex-check-again",
+    pairedId: "codex-already-paired",
+  },
+  grok: {
+    outOfDate: "Your bridge is out of date. Update it to use Grok.",
+    checking: "Checking Grok on your computer…",
+    failed: "Grok could not connect.",
+    billing: "It is billed to your Grok subscription, and your turns stay on your computer.",
+    mailSubject: "Grok%20on%20Windows",
+    name: "Grok",
+    stateId: "grok-state",
+    againId: "grok-check-again",
+    pairedId: "grok-already-paired",
+  },
+} as const;
+type NamedEngineId = keyof typeof NAMED_ENGINE;
+
+function namedVerdict(info: { engines?: BridgeEngine[] }, id: NamedEngineId): { ready: true } | { ready: false; text: string } {
+  const spec = NAMED_ENGINE[id];
   const engines = info.engines;
-  if (!engines) return { ready: false, text: CODEX_OUT_OF_DATE };
-  const entry = engines.find((e) => e.id === "codex");
-  if (!entry) return { ready: false, text: CODEX_UNREADABLE };
+  if (!engines) return { ready: false, text: spec.outOfDate };
+  const entry = engines.find((e) => e.id === id);
+  if (!entry) return { ready: false, text: id === "grok" ? NAMED_ENGINE.grok.outOfDate : NAMED_ENGINE.codex.unreadable };
   if (entry.ready) return { ready: true };
-  if (entry.checking && !entry.reason) return { ready: false, text: CODEX_CHECKING };
+  if (entry.checking && !entry.reason) return { ready: false, text: spec.checking };
   return { ready: false, text: entry.reason ?? "" };
 }
 
@@ -256,9 +278,10 @@ export interface ClaudeCodeConnectProps {
   /**
    * Which program step 1 sets up. "claude" (the default) is today's Claude Code setup.
    * "codex" sets up Codex and tells the app only once the bridge reports Codex ready.
+   * "grok" sets up Grok the same way, on the person's own Grok subscription.
    * Spec: Chat.CodexConnect.PagePart.Units — engine on the connect view.
    */
-  engine?: "claude" | "codex";
+  engine?: "claude" | "codex" | "grok";
 }
 
 /** Seconds the button says Copied for. */
@@ -329,14 +352,15 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
   // Mac and Windows show Option Always On alone; "Always On did not install?" opens Option One Session as the way out. Linux shows both.
   const [rescue, setRescue] = useState(false);
   const [system, setSystem] = useState<ClaudeCodeSystem>(detectSystem);
-  // null until a codex hello has been read. The sentence stays up until the entry is ready.
-  const [codexHold, setCodexHold] = useState<string | null>(null);
-  const [codexReady, setCodexReady] = useState(false);
+  const namedId: NamedEngineId | null = engine === "codex" || engine === "grok" ? engine : null;
+  // null until that engine's hello has been read. The sentence stays up until the entry is ready.
+  const [namedHold, setNamedHold] = useState<string | null>(null);
+  const [namedReady, setNamedReady] = useState(false);
   const toldConnected = useRef(false);
   const savedReadback = useRef<ClaudeCodeReadback | null>(null);
   // Once, on the first render: a pair later in this visit must not switch to the already-paired layout.
   const pairedAtMount = useRef<boolean | null>(null);
-  if (pairedAtMount.current === null) pairedAtMount.current = engine === "codex" && client.load() !== null;
+  if (pairedAtMount.current === null) pairedAtMount.current = namedId !== null && client.load() !== null;
   const onConnectedRef = useRef(onConnected);
   onConnectedRef.current = onConnected;
   const tabRefs = useRef<Partial<Record<ClaudeCodeSystem, HTMLButtonElement | null>>>({});
@@ -351,22 +375,23 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
     [onError],
   );
 
-  // The app is told once, and only when the codex entry is ready. Claude never comes through here.
-  // Spec: Chat.CodexConnect.PagePart.Units — onConnected only when Codex is ready.
-  const settleCodex = useCallback((info: { engines?: BridgeEngine[] }, readback: ClaudeCodeReadback | null) => {
-    const verdict = codexVerdict(info);
+  // The app is told once, and only when the named engine's entry is ready. Claude never comes through here.
+  // Spec: Chat.CodexConnect.PagePart.Units — onConnected only when Codex is ready. Grok uses the same gate.
+  const settleNamed = useCallback((info: { engines?: BridgeEngine[] }, readback: ClaudeCodeReadback | null) => {
+    if (namedId === null) return;
+    const verdict = namedVerdict(info, namedId);
     if (verdict.ready) {
       if (readback && !toldConnected.current) {
         toldConnected.current = true;
-        setCodexReady(true);
+        setNamedReady(true);
         onConnectedRef.current(readback);
       }
       return;
     }
-    setCodexHold(verdict.text);
-  }, []);
+    setNamedHold(verdict.text);
+  }, [namedId]);
 
-  const loadCodexInfo = useCallback(async (): Promise<{ engines?: BridgeEngine[] }> => {
+  const loadNamedInfo = useCallback(async (): Promise<{ engines?: BridgeEngine[] }> => {
     try {
       return await client.bridgeInfo();
     } catch {
@@ -376,13 +401,13 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
   }, [client]);
 
   // A later read (Check again, or the pair that just finished) must beat a read that left earlier.
-  const codexTicket = useRef(0);
-  const refreshCodex = useCallback(async (readback: ClaudeCodeReadback | null, still: () => boolean) => {
-    const mine = ++codexTicket.current;
-    const info = await loadCodexInfo();
-    if (!still() || mine !== codexTicket.current) return;
-    settleCodex(info, readback);
-  }, [loadCodexInfo, settleCodex]);
+  const namedTicket = useRef(0);
+  const refreshNamed = useCallback(async (readback: ClaudeCodeReadback | null, still: () => boolean) => {
+    const mine = ++namedTicket.current;
+    const info = await loadNamedInfo();
+    if (!still() || mine !== namedTicket.current) return;
+    settleNamed(info, readback);
+  }, [loadNamedInfo, settleNamed]);
 
   const enterCode = useCallback(async () => {
     setError(null);
@@ -520,15 +545,15 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
   }, [client]);
 
   useEffect(() => {
-    // Claude does not read engines. Codex reads them at once only when this page opens already paired.
+    // Claude does not read engines. Codex and Grok read them at once only when this page opens already paired.
     // Spec: Chat.CodexConnect.PagePart.Units — codex readiness at mount.
-    if (engine !== "codex" || client.load() === null) return;
+    if (namedId === null || client.load() === null) return;
     let live = true;
-    void refreshCodex(client.readConnected(), () => live);
+    void refreshNamed(client.readConnected(), () => live);
     return () => {
       live = false;
     };
-  }, [engine, client, refreshCodex]);
+  }, [namedId, client, refreshNamed]);
 
   const openWindow = () => {
     // First statement, no await before it: the pop-up is only allowed inside the click.
@@ -551,27 +576,27 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
       const readback = await client.pair(pairCode.replace(/\s/g, ""));
       setPairCode("");
       setBridgeUp(true);
-      // Codex stays on this screen until the bridge says it is ready. Claude tells the app at once, as before.
+      // Codex and Grok stay on this screen until the bridge says that engine is ready. Claude tells the app at once, as before.
       // Spec: Chat.CodexConnect.PagePart.Units — the readiness check runs after pairing.
-      if (engine === "codex") {
+      if (namedId !== null) {
         savedReadback.current = readback;
-        await refreshCodex(readback, () => true);
+        await refreshNamed(readback, () => true);
       } else {
         onConnected(readback);
       }
     } catch (err) {
       // Status 0 is "the bridge did not answer": the client's text there holds a start command of the host. The hint above has the right one.
       const down = err instanceof ClaudeCodeBridgeError && err.status === 0;
-      setError(down ? (isRelay ? BRIDGE_DOWN_LINE_RELAY : BRIDGE_DOWN_LINE) : err instanceof Error ? err.message : engine === "codex" ? "Codex could not connect." : "Claude Code could not connect.");
+      setError(down ? (isRelay ? BRIDGE_DOWN_LINE_RELAY : BRIDGE_DOWN_LINE) : err instanceof Error ? err.message : namedId !== null ? NAMED_ENGINE[namedId].failed : "Claude Code could not connect.");
       if (err instanceof ClaudeCodeBridgeError && err.status === 0) setBridgeUp(false);
     } finally {
       setPairing(false);
     }
-  }, [client, pairing, pairCode, onConnected, setError, engine, refreshCodex, isRelay]);
+  }, [client, pairing, pairCode, onConnected, setError, namedId, refreshNamed, isRelay]);
 
-  const checkCodexAgain = useCallback(async () => {
-    await refreshCodex(savedReadback.current ?? client.readConnected(), () => true);
-  }, [refreshCodex, client]);
+  const checkNamedAgain = useCallback(async () => {
+    await refreshNamed(savedReadback.current ?? client.readConnected(), () => true);
+  }, [refreshNamed, client]);
 
   const cmdBox = ({ text, testId, copyLabel, copyTestId }: { text: string; testId?: string; copyLabel?: string; copyTestId?: string }) => (
     <div className="gcc-cmd">
@@ -752,16 +777,16 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
             <p className="gcc-text">
               <strong>Supported browsers: {listWords(supportedBrowsers)}.</strong>
               {notYetBrowsers.length > 0
-                ? ` ${listWords(notYetBrowsers)} cannot connect to ${engine === "codex" ? "Codex" : "Claude Code"} yet. If you are in ${notYetBrowsers.length === 1 ? "it" : "one of them"}, open this page in ${orWords(supportedBrowsers)}.`
+                ? ` ${listWords(notYetBrowsers)} cannot connect to ${namedId !== null ? NAMED_ENGINE[namedId].name : "Claude Code"} yet. If you are in ${notYetBrowsers.length === 1 ? "it" : "one of them"}, open this page in ${orWords(supportedBrowsers)}.`
                 : ""}{" "}
-              {engine === "codex" ? SAFARI_WINDOW_SENTENCE.replace("Claude Code", "Codex") : SAFARI_WINDOW_SENTENCE}{" "}{supportedBrowsers.includes("Brave") && !isBrave ? `${BRAVE_OTHER_BROWSERS_SENTENCE} ` : ""}{supportedBrowsers.includes("Brave") && isBrave ? "" : ALLOW_BEFORE_PAIR}
+              {namedId !== null ? SAFARI_WINDOW_SENTENCE.replace("Claude Code", NAMED_ENGINE[namedId].name) : SAFARI_WINDOW_SENTENCE}{" "}{supportedBrowsers.includes("Brave") && !isBrave ? `${BRAVE_OTHER_BROWSERS_SENTENCE} ` : ""}{supportedBrowsers.includes("Brave") && isBrave ? "" : ALLOW_BEFORE_PAIR}
             </p>
             {supportedBrowsers.includes("Brave") && isBrave ? <BraveSteps last={BRAVE_LAST_STEP_ITEM} /> : null}
           </li>
         ) : null}
-        {/* Node comes first for Codex: npm needs it. Claude keeps its own order. */}
+        {/* Node comes first for Codex (npm needs it) and for Grok (the bridge is Node). Claude keeps its own order. */}
         {/* Spec: Chat.CodexConnect.PagePart.Units — Node.js before Codex. */}
-        {engine === "codex" ? (
+        {namedId !== null ? (
           <li>
             <p className="gcc-text">
               <strong>Node.js 18 or newer</strong>, the free program that runs the bridge. To check, type this in {T}; it should show v18 or higher:
@@ -830,6 +855,25 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
               Choose Sign in with ChatGPT. This app runs Codex only on your ChatGPT sign-in, never on an API key.
             </p>
           </li>
+        ) : engine === "grok" ? (
+          win ? (
+            <li>
+              <p className="gcc-text" data-testid="grok-windows">Grok is not available in this chat on Windows yet.</p>
+            </li>
+          ) : (
+            <li>
+              <p className="gcc-text">
+                <strong>Grok</strong> signed in with your Grok subscription. Install it once in {T}:
+              </p>
+              {cmdBox({ text: "curl -fsSL https://x.ai/cli/install.sh | bash", testId: "grok-install", copyLabel: "Copy install command" })}
+              <p className="gcc-text">Then sign in:</p>
+              {cmdBox({ text: "grok login", testId: "grok-login", copyLabel: "Copy sign-in command" })}
+              <p className="gcc-text" data-testid="grok-signin-note">
+                Sign in with your Grok account. This app runs Grok only on your own Grok subscription, never on an API key.
+              </p>
+              <p className="gcc-text" data-testid="grok-version">This chat uses Grok from version 5.</p>
+            </li>
+          )
         ) : (
           <li>
           <p className="gcc-text">
@@ -875,7 +919,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
           <p className="gcc-text">Other systems install the same two programs their own way. Option One Session starts without them: chat works, but code chats stop.</p>
         </>
       ) : null}
-      <p className="gcc-text">{engine === "codex" ? "It is billed to your ChatGPT subscription, and your turns stay on your computer." : "It is billed to your Claude subscription, and your turns stay on your computer."}</p>
+      <p className="gcc-text">{namedId !== null ? NAMED_ENGINE[namedId].billing : "It is billed to your Claude subscription, and your turns stay on your computer."}</p>
       {win ? <p className="gcc-text" data-testid="claude-code-windows-allow">{WINDOWS_ALLOW_SENTENCE}</p> : null}
     </>,
   );
@@ -929,7 +973,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
         {supportEmail ? (
           <>
             {" write to "}
-            <a href={`mailto:${supportEmail}?subject=${engine === "codex" ? "Codex%20on%20Windows" : "Claude%20Code%20on%20Windows"}`} data-testid="claude-code-windows-request">
+            <a href={`mailto:${supportEmail}?subject=${namedId !== null ? NAMED_ENGINE[namedId].mailSubject : "Claude%20Code%20on%20Windows"}`} data-testid="claude-code-windows-request">
               {supportEmail}
             </a>
           </>
@@ -941,15 +985,16 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
     </div>
   );
 
-  const codexGate =
-    engine === "codex" && !codexReady && (codexHold !== null || pairedAtMount.current) ? (
+  const named = namedId === null ? null : NAMED_ENGINE[namedId];
+  const namedGate =
+    named !== null && !namedReady && (namedHold !== null || pairedAtMount.current) ? (
       <>
-        {codexHold ? (
-          <p className="gcc-text" data-testid="codex-state">
-            {codexHold}
+        {namedHold ? (
+          <p className="gcc-text" data-testid={named.stateId}>
+            {namedHold}
           </p>
         ) : null}
-        <Button type="button" variant="ghost" onClick={() => void checkCodexAgain()} data-testid="codex-check-again">
+        <Button type="button" variant="ghost" onClick={() => void checkNamedAgain()} data-testid={named.againId}>
           Check again
         </Button>
       </>
@@ -958,19 +1003,19 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
   // Already paired when the page opened: steps 2 and 3 would start a second bridge. Step 1 is what is left.
   // Spec: Chat.CodexConnect.PagePart.Units — already paired at mount.
   const panelBody =
-    engine === "codex" && pairedAtMount.current && !codexReady ? (
+    named !== null && pairedAtMount.current && !namedReady ? (
       <>
         {win ? windowsHelp : null}
         {sectionOne}
-        <p className="gcc-text" data-testid="codex-already-paired">
+        <p className="gcc-text" data-testid={named.pairedId}>
           Your bridge is already paired. Finish step 1, then press Check again.
         </p>
-        {codexGate}
+        {namedGate}
       </>
-    ) : stage === "code" && engine === "codex" && codexHold !== null ? (
+    ) : stage === "code" && named !== null && namedHold !== null ? (
       <>
         {win ? windowsHelp : null}
-        {codexGate}
+        {namedGate}
       </>
     ) : stage === "code" ? (
       <>
@@ -988,9 +1033,9 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
       </>
     );
 
-  // A ready Codex entry has nothing left to show. The app was already told.
+  // A ready Codex or Grok entry has nothing left to show. The app was already told.
   // Spec: Chat.CodexConnect.PagePart.Units — show nothing more once Codex is ready.
-  if (engine === "codex" && codexReady) return null;
+  if (named !== null && namedReady) return null;
 
   return (
     <div className="gcc-connect">
