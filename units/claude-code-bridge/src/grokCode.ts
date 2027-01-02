@@ -35,16 +35,37 @@ export interface GrokCodeTextBits {
   appFolder: string;
   preview: string;
   handoff: string;
+  /** The folder's own name, with control characters already removed by the caller when it can. */
+  folderName?: string;
+  /** The top of the folder, already a marked block, or the empty sentence. */
+  folderTop?: string;
 }
 
-/** The sentences added for a Grok code turn, before the gilb-tool sentence. The caller supplies the shared sentences. */
+/** Shown when the person declines a code card. A written reason, when there is one, comes first. */
+export const GROK_SAID_NO = "The person said no to this. Do not try another way to do the same. Stop and tell them what you wanted to do.";
+
+/** The tool answer for a declined card. The default decline is replaced. Any other message is the person's reason and comes first. */
+export function grokSaidNo(message: string): string {
+  const reason = message.trim();
+  if (!reason || reason === "The person declined.") return GROK_SAID_NO;
+  return `${reason}\n${GROK_SAID_NO}`;
+}
+
+/** The sentences added for a Grok code turn, before the gilb-tool sentence. The caller supplies the shared sentences. An empty standards string is left out. */
 export function grokCodeAddedText(bits: GrokCodeTextBits): string {
   const head = "You work in the chosen folder through these code tools: gilb__code_run, gilb__code_output, gilb__code_stop, gilb__code_read, gilb__code_write, gilb__code_edit, gilb__code_list, gilb__code_search. Call each one with use_tool. Nothing outside the folder can be written. Full computer access does not widen this: you stay inside the folder's box.";
-  const parts = [head, bits.standards, bits.git];
+  const name = typeof bits.folderName === "string" ? bits.folderName.replace(/[\u0000-\u001f\u007f]/g, "").trim() : "";
+  const where = `${name ? `The folder is named ${name}. ` : ""}code_run and every path start in that folder. Your own working directory is an empty folder with nothing to find, and there is nothing to look for outside.`;
+  const several = "Read and write several files in one step, and run the test in the same step as the last write when you can.";
+  const parts = [head, where];
+  if (typeof bits.folderTop === "string" && bits.folderTop.trim()) parts.push(bits.folderTop.trim());
+  if (bits.standards) parts.push(bits.standards);
+  if (bits.git) parts.push(bits.git);
+  parts.push(several);
   if (bits.appFolder) parts.push(bits.appFolder);
   if (bits.preview) parts.push(bits.preview);
   if (bits.handoff) parts.push(bits.handoff);
-  return parts.join(" ");
+  return parts.filter((p) => p.length > 0).join(" ");
 }
 
 export function grokCodeChanges(name: string): boolean {

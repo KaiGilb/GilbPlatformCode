@@ -718,6 +718,7 @@ async function onLine(line) {
         rec.overrideHasView = over.includes("view_image");
         rec.overrideHasPlaywright = over.includes("Playwright");
         rec.overrideHasNpm = over.includes("npm.cmd");
+        if (process.env.FAKE_GROK_KEEP_OVERRIDE === "1") rec.override = over;
       }
     }
     log(rec);

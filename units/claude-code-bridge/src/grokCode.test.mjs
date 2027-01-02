@@ -7,13 +7,14 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createBridge, DEFAULT_GITIGNORE, GIT_OUTSIDE_SUBJECT, grokTurnUsage } from "./bridge.ts";
+import { createBridge, CODER_STANDARDS_SENTENCE, DEFAULT_GITIGNORE, GIT_OUTSIDE_SUBJECT, grokTurnUsage } from "./bridge.ts";
 import { BOX_UNAVAILABLE } from "./codeBox.ts";
 import { GROK_IDLE_MS } from "./grokEngine.ts";
-import { GROK_CODE_ENDED, GROK_CODE_ITSELF } from "./grokCode.ts";
+import { GROK_CODE_ENDED, GROK_CODE_ITSELF, GROK_SAID_NO, grokCodeAddedText, grokSaidNo } from "./grokCode.ts";
 import { removeTestDir } from "./testTeardown.mjs";
 
 const itPosix = process.platform === "win32" ? it.skip : it;
@@ -103,6 +104,7 @@ async function start(extra = {}) {
     XAI_API_KEY: "GROK-CANARY-VALUE",
     ...(extra.env ?? {}),
     ...(extra.urlFile ? { FAKE_GROK_URL_FILE: path.join(dir, "urls.txt") } : {}),
+    FAKE_GROK_KEEP_OVERRIDE: "1",
   };
   const keep = [...new Set([...Object.keys(envBox).filter((n) => n.startsWith("FAKE_GROK_") || n.startsWith("FAKE_CODEX_") || n.startsWith("FAKE_CLAUDE_")), "FAKE_GROK_HANG"])];
   bridge = createBridge({
@@ -206,10 +208,10 @@ async function openTurn(extra) {
   return t;
 }
 
-const approve = (turnId, id, allow) => fetch(`${base}/v1/approval`, {
+const approve = (turnId, id, allow, message) => fetch(`${base}/v1/approval`, {
   method: "POST",
   headers: { "content-type": "application/json", "x-bridge-secret": secret },
-  body: JSON.stringify({ turnId, id, allow }),
+  body: JSON.stringify({ turnId, id, allow, ...(typeof message === "string" ? { message } : {}) }),
 });
 
 it("sends the fresh part of Grok's input, and drops a cached count larger than the input", () => {
@@ -223,6 +225,17 @@ it("sends the fresh part of Grok's input, and drops a cached count larger than t
   expect(grokTurnUsage({ inputTokens: 1, cachedReadTokens: 1 }, "not a model", 100)).toBeUndefined();
   expect(GROK_IDLE_MS).toBeGreaterThanOrEqual(20 * 60 * 1000);
   expect(GROK_CODE_ITSELF).toBe("Grok does the code work itself. It has no separate coding, writing or reading helper.");
+  expect(grokSaidNo("The person declined.")).toBe(GROK_SAID_NO);
+  expect(grokSaidNo("  ")).toBe(GROK_SAID_NO);
+  expect(grokSaidNo("Use the other file")).toBe(`Use the other file\n${GROK_SAID_NO}`);
+  const added = grokCodeAddedText({ standards: "", git: "Keep the git line.", appFolder: "", preview: "", handoff: "", folderName: "app\u0001", folderTop: "The top of the folder is empty." });
+  expect(added).toContain("The folder is named app.");
+  expect(added).toContain("Your own working directory is an empty folder with nothing to find, and there is nothing to look for outside.");
+  expect(added).toContain("The top of the folder is empty.");
+  expect(added).toContain("Read and write several files in one step, and run the test in the same step as the last write when you can.");
+  expect(added).toContain("Keep the git line.");
+  expect(added).not.toContain("find_standard");
+  expect(added).not.toContain("  ");
 });
 
 itDarwin("a code turn writes inside the folder, refuses the outside and a bad type, and a chat turn cannot", async () => {
@@ -278,6 +291,19 @@ itDarwin("a code turn writes inside the folder, refuses the outside and a bad ty
   expect(listed.write).not.toBe("page");
   const overs = rows().filter((r) => r.method === "session/new" && r.overrideChars > 0);
   expect(overs.some((r) => r.overrideHasCode && r.overrideHasOutside && r.overrideHasBox && r.overrideHasGit && r.overrideHasApp && r.overrideHasMain && !r.overrideHasChat && !r.overrideHasView && !r.overrideHasPlaywright && !r.overrideHasNpm)).toBe(true);
+  const told = overs.find((r) => r.overrideHasCode && typeof r.override === "string").override;
+  expect(told).toContain("The folder is named app.");
+  expect(told).toContain("Your own working directory is an empty folder with nothing to find, and there is nothing to look for outside.");
+  expect(told).toContain("Read and write several files in one step, and run the test in the same step as the last write when you can.");
+  expect(told).toContain("gilb__code_write(path, content)");
+  expect(told).toContain("gilb__code_run(command, timeout_seconds?, background?)");
+  const block = /<<<\n([\s\S]*?)\n>>>/.exec(told)[1].split("\n");
+  expect(block).toContain("stray.txt");
+  expect(block).toContain(".gitignore");
+  expect(block).not.toContain(".git/");
+  expect(block).not.toContain("node_modules/");
+  expect(block).not.toContain(".npm-cache/");
+  expect(told).not.toContain(CODER_STANDARDS_SENTENCE);
   expect(lines.some((l) => l.startsWith("grok diag"))).toBe(false);
   const saved = t.events.filter((e) => e[0] === "git_saved").map((e) => e[1]);
   const turnSave = saved.find((s) => s.outside !== true && s.files.includes("note.txt"));
@@ -305,7 +331,16 @@ itDarwin("a code turn writes inside the folder, refuses the outside and a bad ty
   await approve(denied.turnId, card.id, false);
   await denied.done;
   expect(fs.existsSync(path.join(app, "no.txt"))).toBe(false);
-  expect(rows().filter((r) => r.event === "gilb-call").some((r) => String(r.text).includes("The person declined."))).toBe(true);
+  expect(rows().filter((r) => r.event === "gilb-call").some((r) => String(r.text).includes(GROK_SAID_NO))).toBe(true);
+  expect(rows().filter((r) => r.event === "gilb-call" && r.name === "code_write").some((r) => String(r.text).includes("The person declined."))).toBe(false);
+  envBox.FAKE_GROK_CODE_CALLS = calls([{ name: "code_write", arguments: { path: "why.txt", content: "no\n" } }]);
+  const reasoned = await openTurn({ engine: "grok", mode: "code", approval: "each-write", prompt: "CODE-TURN why" });
+  const why = (await until(() => reasoned.events.find((e) => e[0] === "approval_request")))[1];
+  await approve(reasoned.turnId, why.id, false, "Use the other file");
+  await reasoned.done;
+  expect(fs.existsSync(path.join(app, "why.txt"))).toBe(false);
+  const whyText = rows().filter((r) => r.event === "gilb-call" && r.name === "code_write").map((r) => String(r.text)).find((t) => t.includes("Use the other file"));
+  expect(whyText).toBe(grokSaidNo("Use the other file").slice(0, 120));
   envBox.FAKE_GROK_CODE_CALLS = calls([{ name: "code_write", arguments: { path: "yes.txt", content: "yes-body\n" } }]);
   const allowed = await openTurn({ engine: "grok", mode: "code", approval: "each-write", prompt: "CODE-TURN yes" });
   const yes = (await until(() => allowed.events.find((e) => e[0] === "approval_request")))[1];
@@ -673,6 +708,131 @@ itDarwin("two code turns that start together share one check", async () => {
   const [ra, rb] = await Promise.all([a, b]);
   await ra.text();
   await rb.text();
+});
+
+itDarwin("two folders at once do not share a check: one is refused and the other runs", async () => {
+  let release = () => {};
+  const held = new Promise((r) => { release = r; });
+  const seen = [];
+  await start({
+    grokSelfTest: async (input) => {
+      const name = path.basename(input.folder);
+      if (name === "bad" || name === "good") {
+        seen.push(name);
+        await held;
+        if (name === "bad") return { ok: false, reason: "This folder is not for code." };
+      }
+      return { ok: true, skipped: false };
+    },
+  });
+  await waitGrok();
+  fs.mkdirSync(path.join(app, "bad"));
+  fs.mkdirSync(path.join(app, "good"));
+  const post = (project) => fetch(`${base}/v1/turn`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-bridge-secret": secret },
+    body: JSON.stringify({ system: "You are the agent.", prompt: "CODE-TURN", engine: "grok", mode: "code", project }),
+  });
+  const bad = post("bad");
+  const good = post("good");
+  try {
+    await until(() => seen.includes("bad") && seen.includes("good"));
+  } finally {
+    release();
+  }
+  const [rb, rg] = await Promise.all([bad, good]);
+  expect(rb.status).toBe(400);
+  expect((await rb.json()).error).toBe("This folder is not for code.");
+  expect(rg.status).toBe(200);
+  await rg.text();
+  expect(seen.filter((n) => n === "bad").length).toBeGreaterThan(0);
+  expect(seen.filter((n) => n === "good").length).toBeGreaterThan(0);
+});
+
+itDarwin("one step runs side by side, and a command sees the writes that arrived with it", async () => {
+  await start({ script: "slow", urlFile: true, env: { FAKE_GROK_DELAY_MS: "25000" } });
+  await waitGrok();
+  fs.mkdirSync(path.join(app, ".git"));
+  fs.mkdirSync(path.join(app, "node_modules"));
+  fs.mkdirSync(path.join(app, ".npm-cache"));
+  fs.mkdirSync(path.join(app, "src"));
+  fs.writeFileSync(path.join(app, "ok.txt"), "ok\n");
+  fs.writeFileSync(path.join(app, "bad\u0001x.txt"), "no\n");
+  const t = await openTurn({ engine: "grok", mode: "code", prompt: "CODE-TURN where" });
+  await until(() => fs.existsSync(path.join(dir, "urls.txt")) && fs.readFileSync(path.join(dir, "urls.txt"), "utf8").trim());
+  const url = fs.readFileSync(path.join(dir, "urls.txt"), "utf8").trim().split("\n").filter(Boolean).at(-1);
+  const told = rows().find((r) => r.method === "session/new" && typeof r.override === "string" && r.override.includes("gilb__code_write(path, content)")).override;
+  const block = /<<<\n([\s\S]*?)\n>>>/.exec(told)[1].split("\n");
+  expect(told).toContain("The folder is named app.");
+  expect(told).toContain("nothing to look for outside.");
+  expect(block).toContain("ok.txt");
+  expect(block).toContain("src/");
+  expect(block.some((n) => n.includes("\u0001") || n.includes("bad"))).toBe(false);
+  expect(block).not.toContain(".git/");
+  expect(block).not.toContain("node_modules/");
+  expect(block).not.toContain(".npm-cache/");
+  expect(told).not.toContain(CODER_STANDARDS_SENTENCE);
+  const call = (id, name, args) => fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }),
+  }).then(async (r) => ({ status: r.status, text: await r.text() }));
+  const sleepP = call(1, "code_run", { command: "sleep 0.8" });
+  await delay(200);
+  const readAt = Date.now();
+  const read = await call(2, "code_read", { path: "ok.txt" });
+  const readMs = Date.now() - readAt;
+  expect(read.text).toContain("ok");
+  expect(readMs).toBeLessThan(400);
+  await sleepP;
+  const u = new URL(url);
+  const heldBody = JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "code_write", arguments: { path: "a.txt", content: "AAA\n" } } });
+  const socket = net.connect({ host: "127.0.0.1", port: Number(u.port) });
+  const sockChunks = [];
+  socket.on("data", (c) => sockChunks.push(c));
+  await new Promise((resolve, reject) => { socket.once("connect", resolve); socket.once("error", reject); });
+  socket.write(`POST ${u.pathname} HTTP/1.1\r\nHost: 127.0.0.1:${u.port}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: ${Buffer.byteLength(heldBody)}\r\nConnection: close\r\n\r\n`);
+  const bWrite = call(5, "code_write", { path: "b.txt", content: "BBB\n" });
+  let runDone = false;
+  const runP = call(6, "code_run", { command: "cat a.txt b.txt" }).then((r) => { runDone = true; return r; });
+  await delay(120);
+  expect(runDone).toBe(false);
+  socket.write(heldBody);
+  const run = await runP;
+  await bWrite;
+  socket.end();
+  expect(run.text).toContain("AAA");
+  expect(run.text).toContain("BBB");
+  expect(fs.readFileSync(path.join(app, "a.txt"), "utf8")).toBe("AAA\n");
+  const batch = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify([
+      { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "code_write", arguments: { path: "c.txt", content: "CCC\n" } } },
+      { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "code_write", arguments: { path: "d.txt", content: "DDD\n" } } },
+      { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "code_run", arguments: { command: "cat c.txt d.txt" } } },
+    ]),
+  });
+  const batchBody = await batch.json();
+  expect(batchBody[2].result.content[0].text).toContain("CCC");
+  expect(batchBody[2].result.content[0].text).toContain("DDD");
+  await fetch(`${base}/v1/turn/cancel`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify({ turnId: t.turnId }) });
+  await t.done;
+  for (const name of fs.readdirSync(app)) {
+    const p = path.join(app, name);
+    if (fs.lstatSync(p).isDirectory()) fs.rmSync(p, { recursive: true, force: true });
+    else fs.rmSync(p);
+  }
+  for (let i = 0; i < 61; i++) fs.writeFileSync(path.join(app, `f${String(i).padStart(2, "0")}.txt`), "x");
+  envBox.FAKE_GROK_SCRIPT = "code";
+  envBox.FAKE_GROK_CODE_CALLS = "[]";
+  const more = await turn({ engine: "grok", mode: "code", prompt: "CODE-TURN more", tools: [{ name: "find_standard", description: "standards", inputSchema: { type: "object", properties: {} } }] });
+  expect(more.status).toBe(200);
+  const again = rows().filter((r) => r.method === "session/new" && typeof r.override === "string").at(-1).override;
+  const names = /<<<\n([\s\S]*?)\n>>>/.exec(again)[1].split("\n");
+  expect(names).toHaveLength(60);
+  expect(again).toContain("There are more names than this list shows.");
+  expect(again).toContain("find_standard or read_record");
 });
 
 itPosix("a Claude turn and a Codex turn get Unknown tool for a code tool, and no file", async () => {

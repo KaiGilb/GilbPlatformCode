@@ -10,7 +10,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CODEX_NOT_INSTALLED, createBridge, CROSS_CODER_UNKNOWN, DEFAULT_LABEL, fetchCode, GROK_EFFORTS, grokToolListSentence, pairingBanner, parseCli, serviceInstall } from "./bridge.ts";
+import { CODEX_NOT_INSTALLED, createBridge, CROSS_CODER_UNKNOWN, DEFAULT_LABEL, fetchCode, GROK_EFFORTS, GROK_TOOL_SENTENCE, grokToolListSentence, pairingBanner, parseCli, serviceInstall } from "./bridge.ts";
+import { describeCodeTools } from "./codeBox.ts";
 import { GROK_CODE_ITSELF } from "./grokCode.ts";
 import {
   GROK_APIKEY_MSG,
@@ -40,18 +41,68 @@ const RESEARCH = "Research is not available in this chat.";
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32, 7)]).toString("base64");
 const tool = (name) => ({ name, description: name, inputSchema: { type: "object", properties: {} } });
 
-it("names this chat's gilb tools, and stops the list at 80", () => {
+it("gives each tool its arguments, and a plain name when a line or the list does not fit", () => {
+  expect(GROK_TOOL_SENTENCE).toContain("Call it directly with the arguments shown");
+  expect(GROK_TOOL_SENTENCE).toContain("Use search_tool only for a tool shown without them");
   expect(grokToolListSentence([])).toBe("");
-  expect(grokToolListSentence(["a", "b"])).toBe("\nThe gilb tools in this chat: gilb__a, gilb__b");
-  const eighty = Array.from({ length: 80 }, (_, i) => `t${i}`);
-  const full = grokToolListSentence(eighty);
-  expect(full.startsWith("\nThe gilb tools in this chat: gilb__t0, ")).toBe(true);
-  expect(full.endsWith("gilb__t79")).toBe(true);
-  expect(full.includes("and more")).toBe(false);
-  const more = grokToolListSentence([...eighty, "t80"]);
-  expect(more.endsWith(", and more: use search_tool")).toBe(true);
-  expect(more.includes("gilb__t79")).toBe(true);
-  expect(more.includes("gilb__t80")).toBe(false);
+  expect(grokToolListSentence(["a", "b"])).toBe("\nThe gilb tools in this chat:\ngilb__a\ngilb__b");
+  const odd = grokToolListSentence([{ name: "odd", inputSchema: { type: "string" } }, { name: "none", inputSchema: null }]);
+  expect(odd).toBe("\nThe gilb tools in this chat:\ngilb__odd\ngilb__none");
+  const boom = { type: "object" };
+  Object.defineProperty(boom, "properties", { get() { throw new Error("boom"); } });
+  expect(grokToolListSentence([{ name: "boom", inputSchema: boom }])).toBe("\nThe gilb tools in this chat:\ngilb__boom");
+  expect(grokToolListSentence([{ name: "q", inputSchema: { type: "object", properties: { a: { type: "string" } }, required: "a" } }])).toBe("\nThe gilb tools in this chat:\ngilb__q");
+  expect(grokToolListSentence([{ name: "z", inputSchema: { type: "object", properties: {} } }])).toContain("gilb__z()");
+  const shaped = grokToolListSentence([{
+    name: "pick",
+    inputSchema: {
+      type: "object",
+      required: ["kind", "files"],
+      properties: {
+        kind: { type: "string", enum: ["a", "b", "c"] },
+        files: { type: "array", items: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] } },
+        note: { type: "string" },
+        config: { type: "object", properties: { host: { type: "string" }, port: { type: "integer" } }, required: ["host"] },
+        tags: { type: "array", items: { type: "string" } },
+        many: { type: "string", enum: ["a", "b", "c", "d", "e", "f", "g"] },
+      },
+    },
+  }]);
+  expect(shaped).toContain("gilb__pick(kind: a|b|c, files[{path, content}], note?, config?{host, port?}, tags?[], many?)");
+  const chat = grokToolListSentence([{ name: "echo", description: "Says hello to the person.", inputSchema: { type: "object", properties: { word: { type: "string" } }, required: ["word"] } }]);
+  expect(chat).toContain("gilb__echo(word)");
+  expect(chat).not.toContain("Says hello");
+  const dropped = grokToolListSentence([{
+    name: "long",
+    code: true,
+    description: `${"W".repeat(190)}.`,
+    inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+  }]);
+  expect(dropped).toContain("gilb__long(path)");
+  expect(dropped).not.toContain("WWW");
+  const props = {};
+  const required = [];
+  for (let i = 0; i < 40; i++) {
+    props[`p${i}`] = { type: "string" };
+    required.push(`p${i}`);
+  }
+  const many = Array.from({ length: 100 }, (_, i) => ({ name: `t${i}`, inputSchema: { type: "object", properties: props, required } }));
+  const full = grokToolListSentence(many);
+  const lines = full.trim().split("\n").slice(1);
+  expect(full.length).toBeLessThanOrEqual(12_000);
+  expect(full.startsWith("\nThe gilb tools in this chat:\ngilb__t0(")).toBe(true);
+  expect(lines.every((l) => l.length <= 200)).toBe(true);
+  expect(lines.some((l) => /^gilb__t\d+$/.test(l))).toBe(true);
+  const code = grokToolListSentence(describeCodeTools().map((t) => ({ name: t.name, inputSchema: t.inputSchema, description: t.description, code: true })));
+  expect(code).toContain("gilb__code_write(path, content) Write a file in the project folder.");
+  expect(code).toContain("gilb__code_run(command, timeout_seconds?, background?) Run a command in the project folder with /bin/bash -c and no stdin.");
+  expect(code).toContain("gilb__code_read(path, offset?, limit?) Read a text file in the project folder, with line numbers.");
+  expect(code).toContain("gilb__code_edit(path, old, new, all?) Replace old with new in a file in the project folder.");
+  expect(code).toContain("gilb__code_list(path?, depth?) List files under a path in the project folder.");
+  expect(code).toContain("gilb__code_search(pattern, path?, glob?) Search file contents in the project folder with a regular expression.");
+  expect(code).toContain("gilb__code_output(id) The output so far of a background command started by code_run.");
+  expect(code).toContain("gilb__code_stop(id) Stop a background command and its child processes, and return the output so far.");
+  for (const line of code.trim().split("\n").slice(1)) expect(line.length).toBeLessThanOrEqual(200);
 });
 
 let dir;
