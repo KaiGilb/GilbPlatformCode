@@ -10,7 +10,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createBridge, CROSS_CODER_UNKNOWN, DEFAULT_LABEL, fetchCode, GROK_CHAT_ONLY, GROK_EFFORTS, grokToolListSentence, pairingBanner, parseCli, serviceInstall } from "./bridge.ts";
+import { CODEX_NOT_INSTALLED, createBridge, CROSS_CODER_UNKNOWN, DEFAULT_LABEL, fetchCode, GROK_CHAT_ONLY, GROK_EFFORTS, grokToolListSentence, pairingBanner, parseCli, serviceInstall } from "./bridge.ts";
 import {
   GROK_APIKEY_MSG,
   GROK_MODEL_MSG,
@@ -593,7 +593,7 @@ describe("Grok on the bridge", () => {
 
 describe("Grok does not hold the start", () => {
   const BUILT = path.join(HERE, "..", "bridge", "bridge.mjs");
-  const CODEX_NOT = "Codex is not installed on this computer (the `codex` command was not found). Install it with `npm install -g @openai/codex`, run `codex login` and choose Sign in with ChatGPT.";
+  const CODEX_NOT = CODEX_NOT_INSTALLED;
 
   async function freePort() {
     for (;;) {

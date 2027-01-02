@@ -134,7 +134,7 @@ it("exports the sentences and the limits", () => {
   expect(G.GROK_KILL_GRACE_MS).toBe(3000);
   expect(G.GROK_LINE_MAX).toBe(16 * 1024 * 1024);
   expect(G.GROK_MCP_OUTPUT_MAX).toBe(400_000);
-  expect(G.GROK_NOT_INSTALLED).toBe("Grok is not installed on this computer (the `grok` command was not found). Install Grok Build, run `grok login`, then try again.");
+  expect(G.GROK_NOT_INSTALLED).toBe("Grok is not installed on this computer (the `grok` command was not found). Install it and sign in: the Connect window in the app shows the commands for your computer.");
   expect(G.GROK_TOO_OLD).toBe("Grok 1.0.77 or newer is needed. Run `grok update`.");
   expect(G.GROK_APIKEY_MSG).toBe("Grok is set to use an API key. This bridge runs Grok only on your own Grok subscription. Run `grok login` and sign in with your Grok account.");
   expect(G.GROK_NONE_MSG).toBe("Grok is not signed in. Run `grok login` and sign in with your Grok account.");

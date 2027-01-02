@@ -10189,7 +10189,7 @@ export const GROK_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
 const CODEX_MODEL_RE = /^[a-z0-9][a-z0-9.-]{0,62}$/;
 /** Shown when `codex` cannot be found, on a turn and in hello. */
-export const CODEX_NOT_INSTALLED = "Codex is not installed on this computer (the `codex` command was not found). Install it with `npm install -g @openai/codex`, run `codex login` and choose Sign in with ChatGPT.";
+export const CODEX_NOT_INSTALLED = "Codex is not installed on this computer (the `codex` command was not found). Install it and sign in with ChatGPT: the Connect window in the app shows the commands for your computer.";
 const CODEX_TOO_OLD = "Codex 0.174 or newer is needed. Update Codex.";
 const CODEX_APIKEY_MSG = "Codex is signed in with an API key. This bridge runs Codex only on your ChatGPT sign-in. Run `codex logout`, then `codex login` and choose Sign in with ChatGPT.";
 const CODEX_NONE_MSG = "Codex is not signed in. Run `codex login` and choose Sign in with ChatGPT.";
@@ -11385,10 +11385,10 @@ export function resolveCodexLaunch(bin: string, env: NodeJS.ProcessEnv = process
   const found = resolveCodexBin(bin, env, home, platform, nodePath, o.fixedDirs);
   if (!found) return { ok: false, reason: CODEX_NOT_INSTALLED };
   if (platform === "win32") {
-    // The "found, but not safe to start" sentence is not named in the brief. It mirrors Claude's, with Codex's install line.
+    // A .cmd the bridge cannot read is refused. The sentence points at the Connect window: `npm install -g` fails when npm's folder is owned by root.
     return resolveClaudeLaunch(found, env, { ...o, platform: "win32", home }, {
       missing: () => CODEX_NOT_INSTALLED,
-      refused: (p) => `Codex was found as ${codexNoPaths(p)}, which the bridge cannot start safely. Install it with \`npm install -g @openai/codex\`, then start the bridge again.`,
+      refused: (p) => `Codex was found as ${codexNoPaths(p)}, which the bridge cannot start safely. Install it and sign in with ChatGPT: the Connect window in the app shows the commands for your computer. Then start the bridge again.`,
     });
   }
   let real = found;
@@ -21468,8 +21468,10 @@ const serviceFiles = (opts: CliOptions, home: string, platform: string = process
   };
 };
 
-/** Today's refusal when `claude` cannot be found. Kept as its own sentence so a computer with no Codex still sees it unchanged. */
+/** The Claude line when `claude` cannot be found and Codex or Grok was found. When none of the three is found, install says so in one sentence instead. */
 const CLAUDE_NOT_FOUND_INSTALL = "Claude Code (`claude`) was not found. Install it and run `claude auth login`, then run --install again.";
+/** `--install` when Claude Code, Codex and Grok are all missing, whichever page the person came from. */
+const NONE_FOUND_INSTALL = "No Claude Code, Codex or Grok was found on this computer. Install the one you want to use and sign in: the Connect window in the app shows the commands. Then run this command again.";
 
 /** The arguments `--install` records. `--codex` and `--grok` sit after `--claude` when that binary was found, and are left out when it was not. */
 function serviceEngineArgs(port: number, stateDir: string, claudeBin: string | null, codexBin: string | null, extraOrigins: string[], workspace: string | undefined, grokBin: string | null = null): string[] {
@@ -21549,7 +21551,8 @@ async function grokInstallFacts(opts: CliOptions, deps: ServiceDeps, platform: s
 
 /**
  * `--install`: checks Claude Code first, then Codex, then Grok. It installs when at least one is ready.
- * A computer with no Codex and no Grok, and a Claude check that fails, sees the same refusal as before.
+ * When Claude was found but is not signed in, and Codex and Grok are both missing, the refusal is unchanged.
+ * When all three are missing, the refusal names all three and points at the Connect window.
  * deps: { launchctl, uid, home, nodePath, file, env, log }
  */
 export async function serviceInstall(opts: CliOptions, deps: ServiceDeps): Promise<ServiceResult> {
@@ -21585,8 +21588,12 @@ export async function serviceInstall(opts: CliOptions, deps: ServiceDeps): Promi
     const codex = await codexInstallFacts(opts, deps, platform);
     const grok = await grokInstallFacts(opts, deps, platform, codex.check.ok ? grokCap : null);
     if (!codex.check.ok && !grok.check.ok) {
-      // Neither Codex nor Grok on this computer: the refusal is today's sentence, with nothing about them added.
-      if (!codex.check.installed && !grok.check.installed) return { ok: false, message: claudeBin ? `Not installed.\n${claudeReason}` : claudeReason };
+      // Neither Codex nor Grok on this computer.
+      if (!codex.check.installed && !grok.check.installed) {
+        // Claude found, not signed in: today's message. None of the three found: one sentence, also from the Grok page.
+        if (claudeBin) return { ok: false, message: `Not installed.\n${claudeReason}` };
+        return { ok: false, message: NONE_FOUND_INSTALL };
+      }
       const lines = [`Claude Code: ${claudeReason}`];
       if (codex.check.installed) lines.push(`Codex: ${codex.check.reason}`);
       if (grok.check.installed && !grok.unchecked) lines.push(`Grok: ${grok.check.reason}`);

@@ -22,7 +22,7 @@ export const GROK_KILL_GRACE_MS = 3000;
 export const GROK_LINE_MAX = 16 * 1024 * 1024;
 export const GROK_MCP_OUTPUT_MAX = 400_000;
 
-export const GROK_NOT_INSTALLED = "Grok is not installed on this computer (the `grok` command was not found). Install Grok Build, run `grok login`, then try again.";
+export const GROK_NOT_INSTALLED = "Grok is not installed on this computer (the `grok` command was not found). Install it and sign in: the Connect window in the app shows the commands for your computer.";
 export const GROK_TOO_OLD = "Grok 1.0.77 or newer is needed. Run `grok update`.";
 export const GROK_APIKEY_MSG = "Grok is set to use an API key. This bridge runs Grok only on your own Grok subscription. Run `grok login` and sign in with your Grok account.";
 export const GROK_NONE_MSG = "Grok is not signed in. Run `grok login` and sign in with your Grok account.";

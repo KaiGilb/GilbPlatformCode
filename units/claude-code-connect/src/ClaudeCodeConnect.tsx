@@ -74,8 +74,8 @@ export const NOT_YET_BROWSERS: readonly string[] = [];
 
 /** Mac: look up the newest LTS release on nodejs.org, download its official .pkg, run the installer (asks for the Mac password). Raw string: the shell must see \t, $10, $1 and $V as written. */
 export const NODE_INSTALL_MAC = String.raw`V=$(curl -fsSL https://nodejs.org/dist/index.tab | awk -F'\t' 'NR>1 && $10!="-" && v=="" {v=$1} END {print v}') && curl -fsSL "https://nodejs.org/dist/$V/node-$V.pkg" -o /tmp/node.pkg && sudo installer -pkg /tmp/node.pkg -target /`;
-/** Linux (Debian and Ubuntu): the two programs Claude Code's sandbox needs for code chats. The bridge names the same line when they are missing. */
-export const SANDBOX_INSTALL_LINUX = "sudo apt-get install -y bubblewrap socat";
+/** Linux (Debian and Ubuntu): curl, then the two programs a code chat's sandbox needs. A fresh Ubuntu has no curl, and every later command on this page uses it. */
+export const SANDBOX_INSTALL_LINUX = "sudo apt-get install -y curl bubblewrap socat";
 /** Windows: winget installs the LTS release of Node.js. */
 export const NODE_INSTALL_WINDOWS = "winget install OpenJS.NodeJS.LTS";
 
@@ -101,6 +101,22 @@ export const RELAY_FAILED =
 
 /** Install line for Claude Code (Mac and Linux), the same as Anthropic's setup page and our support pages. */
 export const CLAUDE_INSTALL_UNIX = "curl -fsSL https://claude.ai/install.sh | bash";
+/** Install line for Claude Code on Windows: Anthropic's own PowerShell line. */
+export const CLAUDE_INSTALL_WINDOWS = "irm https://claude.ai/install.ps1 | iex";
+/** Sign-in line for Claude Code, on every system. */
+export const CLAUDE_LOGIN = "claude auth login";
+/** Codex on Mac and Linux. `--prefix ~/.local` keeps the install out of root's global folder. */
+export const CODEX_INSTALL_UNIX = "npm install -g --prefix ~/.local @openai/codex";
+/** Codex on Mac and Linux. The new binary is not on PATH in the window that installed it. */
+export const CODEX_LOGIN_UNIX = "~/.local/bin/codex login";
+/** Codex on Windows. PowerShell's default policy refuses `npm.ps1`; `npm.cmd` runs. */
+export const CODEX_INSTALL_WINDOWS = "npm.cmd install -g @openai/codex";
+/** Codex on Windows. PowerShell's default policy refuses `codex.ps1`; `codex.cmd` runs. */
+export const CODEX_LOGIN_WINDOWS = "codex.cmd login";
+/** Grok on Mac and Linux, xAI's installer. */
+export const GROK_INSTALL_UNIX = "curl -fsSL https://x.ai/cli/install.sh | bash";
+/** Grok on Mac and Linux. The installer writes this binary, which is not on PATH in that same window. */
+export const GROK_LOGIN_UNIX = "~/.grok/bin/grok login";
 /** How to open Terminal on a Mac. */
 export const MAC_OPEN_TERMINAL = "To open Terminal: press Command and Space, type Terminal, press Enter.";
 /** What a good Always On install prints first, on every system. */
@@ -770,6 +786,15 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
         </>
       ) : null}
       {system === "mac" ? <p className="gcc-text" data-testid="claude-code-mac-open">{MAC_OPEN_TERMINAL}</p> : null}
+      {system === "linux" ? (
+        <>
+          <p className="gcc-text" data-testid="claude-code-linux-sandbox">
+            First install three small programs. Option Always On does not install without them. On Debian and Ubuntu, paste this in {T}; it asks for your password:
+          </p>
+          {cmdBox({ text: SANDBOX_INSTALL_LINUX, testId: "claude-code-linux-sandbox-command", copyTestId: "claude-code-linux-sandbox-copy", copyLabel: "Copy sandbox programs command" })}
+          <p className="gcc-text">Other systems install the same programs their own way. Option One Session starts without them: chat works, but code chats stop.</p>
+        </>
+      ) : null}
       <p className="gcc-text">{system === "mac" ? "You need a supported browser and two programs on your computer:" : "You need two programs on your computer:"}</p>
       <ul className="gcc-list">
         {system === "mac" ? (
@@ -823,34 +848,32 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
         ) : (
           <li>
             <p className="gcc-text">
-              {win ? (
-                <>
-                  <strong>Claude Code for Windows</strong>, signed in with your Claude subscription. Install it from Anthropic's setup page (
-                  <a href="https://code.claude.com/docs/en/setup" target="_blank" rel="noopener noreferrer">
-                    code.claude.com/docs/en/setup
-                  </a>
-                  ), then sign in once in {T}:
-                </>
-              ) : (
-                <>
-                  <strong>Claude Code</strong>, signed in with your Claude subscription. If it is missing, paste this in {T}:
-                </>
-              )}
+              <strong>{win ? "Claude Code for Windows" : "Claude Code"}</strong>, signed in with your Claude subscription. If it is missing, paste this in {T}:
             </p>
-            {!win ? cmdBox({ text: CLAUDE_INSTALL_UNIX, testId: "claude-code-install-claude", copyLabel: "Copy Claude Code install command" }) : null}
-            {!win ? <p className="gcc-text">When it finishes, open a new {T} window and sign in:</p> : null}
-            {cmdBox({ text: "claude auth login", copyLabel: "Copy sign-in command" })}
-            {!win ? <p className="gcc-text" data-testid="claude-code-command-not-found">If it says command not found, do what the installer printed under Setup notes.</p> : null}
+            {cmdBox({ text: win ? CLAUDE_INSTALL_WINDOWS : CLAUDE_INSTALL_UNIX, testId: "claude-code-install-claude", copyLabel: "Copy Claude Code install command" })}
+            <p className="gcc-text">When it finishes, open a new {T} window and sign in:</p>
+            {cmdBox({ text: CLAUDE_LOGIN, copyLabel: "Copy sign-in command" })}
+            {win ? (
+              <p className="gcc-text">
+                <a href="https://code.claude.com/docs/en/setup" target="_blank" rel="noopener noreferrer">
+                  Or see Anthropic's setup page
+                </a>
+                .
+              </p>
+            ) : (
+              <p className="gcc-text" data-testid="claude-code-command-not-found">If it says command not found, do what the installer printed under Setup notes.</p>
+            )}
           </li>
         )}
         {engine === "codex" ? (
           <li>
             <p className="gcc-text">
-              <strong>Codex</strong> signed in with your ChatGPT subscription. Install it once in {T}:
+              <strong>Codex</strong> signed in with your ChatGPT subscription. If it is missing, paste this in {T}:
             </p>
-            {cmdBox({ text: "npm install -g @openai/codex", testId: "codex-install", copyLabel: "Copy install command" })}
+            {cmdBox({ text: win ? CODEX_INSTALL_WINDOWS : CODEX_INSTALL_UNIX, testId: "codex-install", copyLabel: "Copy install command" })}
             <p className="gcc-text">Then sign in:</p>
-            {cmdBox({ text: "codex login", testId: "codex-login", copyLabel: "Copy sign-in command" })}
+            {cmdBox({ text: win ? CODEX_LOGIN_WINDOWS : CODEX_LOGIN_UNIX, testId: "codex-login", copyLabel: "Copy sign-in command" })}
+            {win ? null : <p className="gcc-text">Already had Codex? Sign in with codex login.</p>}
             <p className="gcc-text" data-testid="codex-signin-note">
               Choose Sign in with ChatGPT. This app runs Codex only on your ChatGPT sign-in, never on an API key.
             </p>
@@ -863,15 +886,15 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
           ) : (
             <li>
               <p className="gcc-text">
-                <strong>Grok</strong> signed in with your Grok subscription. Install it once in {T}:
+                <strong>Grok</strong> signed in with your Grok subscription. If it is missing, paste this in {T}:
               </p>
-              {cmdBox({ text: "curl -fsSL https://x.ai/cli/install.sh | bash", testId: "grok-install", copyLabel: "Copy install command" })}
+              {cmdBox({ text: GROK_INSTALL_UNIX, testId: "grok-install", copyLabel: "Copy install command" })}
               <p className="gcc-text">Then sign in:</p>
-              {cmdBox({ text: "grok login", testId: "grok-login", copyLabel: "Copy sign-in command" })}
+              {cmdBox({ text: GROK_LOGIN_UNIX, testId: "grok-login", copyLabel: "Copy sign-in command" })}
               <p className="gcc-text" data-testid="grok-signin-note">
                 Sign in with your Grok account. This app runs Grok only on your own Grok subscription, never on an API key.
               </p>
-              <p className="gcc-text" data-testid="grok-version">This chat uses Grok from version 4.7.</p>
+              <p className="gcc-text" data-testid="grok-version">This chat uses the model Grok 4.7 or newer.</p>
             </li>
           )
         ) : (
@@ -910,15 +933,6 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
         </li>
         )}
       </ul>
-      {system === "linux" ? (
-        <>
-          <p className="gcc-text" data-testid="claude-code-linux-sandbox">
-            Option Always On needs two helper programs, bubblewrap and socat, and does not install without them. On Debian and Ubuntu, paste this in {T}; it asks for your password:
-          </p>
-          {cmdBox({ text: SANDBOX_INSTALL_LINUX, testId: "claude-code-linux-sandbox-command", copyTestId: "claude-code-linux-sandbox-copy", copyLabel: "Copy sandbox programs command" })}
-          <p className="gcc-text">Other systems install the same two programs their own way. Option One Session starts without them: chat works, but code chats stop.</p>
-        </>
-      ) : null}
       <p className="gcc-text">{namedId !== null ? NAMED_ENGINE[namedId].billing : "It is billed to your Claude subscription, and your turns stay on your computer."}</p>
       {win ? <p className="gcc-text" data-testid="claude-code-windows-allow">{WINDOWS_ALLOW_SENTENCE}</p> : null}
     </>,
