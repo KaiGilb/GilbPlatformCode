@@ -128,7 +128,7 @@ afterEach(() => {
 
 it("exports the sentences and the limits", () => {
   expect(G.GROK_MIN_VERSION).toBe("1.0.77");
-  expect(G.GROK_MIN_MODEL_MAJOR).toBe(5);
+  expect(G.GROK_MIN_MODEL).toEqual([4, 7]);
   expect(G.GROK_IDLE_MS).toBe(35 * 60 * 1000);
   expect(G.GROK_TURN_MAX_MS).toBe(24 * 60 * 60 * 1000);
   expect(G.GROK_KILL_GRACE_MS).toBe(3000);
@@ -139,7 +139,7 @@ it("exports the sentences and the limits", () => {
   expect(G.GROK_APIKEY_MSG).toBe("Grok is set to use an API key. This bridge runs Grok only on your own Grok subscription. Run `grok login` and sign in with your Grok account.");
   expect(G.GROK_NONE_MSG).toBe("Grok is not signed in. Run `grok login` and sign in with your Grok account.");
   expect(G.GROK_UNREADABLE_MSG).toBe("Grok did not confirm your subscription sign-in. Wait a minute, then try again. If this keeps happening, run `grok login`.");
-  expect(G.GROK_NO_MODEL_MSG).toBe("Your Grok account does not have Grok 5 yet. This chat uses Grok from version 5.");
+  expect(G.GROK_NO_MODEL_MSG).toBe("Your Grok account does not have Grok 4.7 or newer. This chat uses Grok from version 4.7.");
   expect(G.GROK_WINDOWS_MSG).toBe("Grok is not available in this chat on Windows yet.");
   expect(G.GROK_LIMITS_MSG).toBe("The bridge stopped this turn: Grok did not start with only this chat's tools.");
   expect(G.GROK_GUARD_MSG).toBe("The bridge stopped this turn: Grok tried to use a tool this chat does not allow.");
@@ -206,16 +206,30 @@ it("uses each model's own efforts and context, and skips a model that has no rea
   expect(parsed.find((m) => m.id === "grok-5").efforts).toEqual([]);
   expect(parsed.find((m) => m.id === "grok-5").contextTokens).toBeUndefined();
   expect(G.chooseGrokModel(parsed, { anyModel: false })).toBe("grok-5");
-  expect(G.chooseGrokModel(parsed, { anyModel: true })).toBe("grok-4.7");
+  expect(G.chooseGrokModel(parsed, { anyModel: true })).toBe("grok-5");
 });
 
-it("keeps Grok 5 and leaves Grok 4 out, unless anyModel is set", () => {
-  expect(G.grokModelAllowed("grok-5-beta", { anyModel: false })).toBe(true);
-  expect(G.grokModelAllowed("grok-5", { anyModel: false })).toBe(true);
-  expect(G.grokModelAllowed("grok-10", { anyModel: false })).toBe(true);
-  expect(G.grokModelAllowed("grok-4.7", { anyModel: false })).toBe(false);
-  expect(G.grokModelAllowed("grok-4.7", { anyModel: true })).toBe(true);
+it("allows Grok 4.7 and newer, and the highest version is the one a turn uses", () => {
+  const off = { anyModel: false };
+  for (const id of ["grok-4.7", "grok-4.7-build-fast", "grok-4.10", "grok-5-beta", "grok-5", "grok-5.1", "grok-10"]) {
+    expect(G.grokModelAllowed(id, off), id).toBe(true);
+  }
+  for (const id of ["grok-4.6", "grok-4.5", "grok-4", "grok-3"]) expect(G.grokModelAllowed(id, off), id).toBe(false);
+  expect(G.grokModelVersion("grok-4")).toEqual([4, 0]);
+  expect(G.grokModelVersion("grok-5-beta")).toEqual([5, 0]);
+  expect(G.grokModelVersion("grok-4.10")).toEqual([4, 10]);
+  expect(G.grokModelAllowed("grok-4.6", { anyModel: true })).toBe(true);
   expect(G.grokModelAllowed("not-grok", { anyModel: true })).toBe(false);
+  const model = (id, isDefault = false) => ({ id, label: id, default: isDefault, efforts: ["low"] });
+  const today = [model("grok-4.7", true), model("grok-4.7-build-fast"), model("grok-4.6"), model("grok-4.5")];
+  expect(G.chooseGrokModel(today, off)).toBe("grok-4.7");
+  const fastFirst = [model("grok-4.7-build-fast"), model("grok-4.7"), model("grok-4.6")];
+  expect(G.chooseGrokModel(fastFirst, off)).toBe("grok-4.7-build-fast");
+  expect(G.chooseGrokModel([model("grok-4.7-build-fast"), model("grok-4.7", true)], off)).toBe("grok-4.7");
+  const withFive = [model("grok-4.7", true), model("grok-5-beta"), model("grok-5"), model("grok-4.6")];
+  expect(G.chooseGrokModel(withFive, off)).toBe("grok-5-beta");
+  expect(G.chooseGrokModel([model("grok-5-beta"), model("grok-5", true), model("grok-4.7", true)], off)).toBe("grok-5");
+  expect(G.chooseGrokModel([model("grok-4.7", true), model("grok-5.1"), model("grok-10")], off)).toBe("grok-10");
   expect(G.grokVersionOf("grok 1.0.77 (abc) [stable]")).toBe("1.0.77");
   expect(G.grokVersionAtLeast("1.0.77")).toBe(true);
   expect(G.grokVersionAtLeast("1.0.76")).toBe(false);
@@ -380,8 +394,8 @@ itPosix("each sign-in sentence is its own result, and a key does not start a chi
   expect(sub.result.signIn).toBe("subscription");
   expect(sub.result.installed).toBe(true);
   expect(sub.result.supported).toBe(true);
-  expect(sub.result.models.map((m) => m.id).sort()).toEqual(["grok-10", "grok-5", "grok-5-beta"]);
-  expect(sub.result.models.some((m) => m.id === "grok-4.7")).toBe(false);
+  expect(sub.result.models.map((m) => m.id).sort()).toEqual(["grok-10", "grok-4.7", "grok-5", "grok-5-beta"]);
+  expect(sub.result.models.some((m) => m.id === "grok-4.7")).toBe(true);
   const agent = sub.rows.filter((r) => r.event === "boot" && r.argv.includes("agent"));
   expect(agent).toHaveLength(1);
   expect(agent[0].argv).not.toContain("--agent-profile");
@@ -465,8 +479,12 @@ itPosix("a probe removes the session folder it made, and leaves a link alone", a
   expect(fs.readFileSync(path.join(keep, "marker"), "utf8")).toBe("stay");
 });
 
-itPosix("no Grok 5 left says so", async () => {
-  const { result } = await probe({ FAKE_GROK_MODELS: "grok-4.7" });
+itPosix("Grok 4.7 is enough, and an older 4 is not", async () => {
+  const enough = await probe({ FAKE_GROK_MODELS: "grok-4.7" });
+  expect(enough.result.signIn).toBe("subscription");
+  expect(enough.result.models.map((m) => m.id)).toEqual(["grok-4.7"]);
+  expect(enough.result.reason).toBeUndefined();
+  const { result } = await probe({ FAKE_GROK_MODELS: "grok-4.6,grok-4" });
   expect(result.signIn).toBe("subscription");
   expect(result.models).toEqual([]);
   expect(result.reason).toBe(G.GROK_NO_MODEL_MSG);
@@ -764,14 +782,17 @@ itPosix("the model and the effort are set with a bare string, and a rejected one
   expect(blocked.rows.some((r) => r.method === "session/set_config_option")).toBe(false);
   const unnamed = await turn({}, { anyModel: false });
   expect(unnamed.result.answer).toBe("OK.");
-  expect(unnamed.result.model).toBe("grok-5-beta");
-  expect(unnamed.rows.find((r) => r.configId === "model").value).toBe("grok-5-beta");
-  const none = await turn({ FAKE_GROK_MODELS: "grok-4.7,grok-4.6" }, { anyModel: false });
+  expect(unnamed.result.model).toBe("grok-10");
+  expect(unnamed.rows.find((r) => r.configId === "model").value).toBe("grok-10");
+  const four = await turn({ FAKE_GROK_MODELS: "grok-4.7,grok-4.6" }, { anyModel: false });
+  expect(four.result.answer).toBe("OK.");
+  expect(four.result.model).toBe("grok-4.7");
+  const none = await turn({ FAKE_GROK_MODELS: "grok-4.6,grok-4" }, { anyModel: false });
   expect(none.result.error).toBe(G.GROK_NO_MODEL_MSG);
   expect(methods(none.rows)).not.toContain("session/prompt");
   const resumed = await turn({}, { anyModel: false, resumeSessionId: "01a2d000-0000-7000-8000-0000000000bb" });
-  expect(resumed.result.model).toBe("grok-5-beta");
-  expect(resumed.rows.find((r) => r.configId === "model").value).toBe("grok-5-beta");
+  expect(resumed.result.model).toBe("grok-10");
+  expect(resumed.rows.find((r) => r.configId === "model").value).toBe("grok-10");
   const order = ["low", "medium", "high", "xhigh", "max", "ultra"];
   const clamp = (asked, supported) => {
     if (!asked || !supported || supported.length === 0) return undefined;

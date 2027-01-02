@@ -104,7 +104,7 @@ describe("ClaudeCodeConnect grok", () => {
       expect(screen.getByTestId("grok-signin-note")).toHaveTextContent(
         "Sign in with your Grok account. This app runs Grok only on your own Grok subscription, never on an API key.",
       );
-      expect(screen.getByTestId("grok-version")).toHaveTextContent("This chat uses Grok from version 5.");
+      expect(screen.getByTestId("grok-version")).toHaveTextContent("This chat uses Grok from version 4.7.");
       expect(text).toContain("It is billed to your Grok subscription, and your turns stay on your computer.");
       expect(text).toContain("Firefox cannot connect to Grok yet.");
       expect(text).toContain("In Safari, Grok uses a small bridge window");

@@ -871,7 +871,7 @@ export function ClaudeCodeConnect({ client, commands, onConnected, onError, supp
               <p className="gcc-text" data-testid="grok-signin-note">
                 Sign in with your Grok account. This app runs Grok only on your own Grok subscription, never on an API key.
               </p>
-              <p className="gcc-text" data-testid="grok-version">This chat uses Grok from version 5.</p>
+              <p className="gcc-text" data-testid="grok-version">This chat uses Grok from version 4.7.</p>
             </li>
           )
         ) : (
