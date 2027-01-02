@@ -13490,7 +13490,7 @@ export interface BridgeOptions {
   codexBin?: string | undefined;
   /** The Grok CLI. Grok exists for this bridge only when this is a non-empty string. The command line passes `grok` when `--grok` is absent. */
   grokBin?: string | undefined;
-  /** Tests and this computer's own runs: a model below Grok 5 is allowed. Absent: only Grok 5 and newer. */
+  /** Tests and this computer's own runs: a model below Grok 4.7 is allowed. Absent: only Grok 4.7 and newer. */
   grokAnyModel?: boolean | undefined;
   /** Tests only: shorten or move the self-test of a Codex version ({@link codexSelfTest}): the whole limit, how long the folder's own tool is watched, and where its private folder is made. */
   codexSelfTest?: { totalMs?: number | undefined; settleMs?: number | undefined; tmpRoot?: string | undefined } | undefined;
@@ -21313,7 +21313,7 @@ export function parseCli(argv: string[]) {
     claude: val("--claude"),
     codex: val("--codex"),
     grok: val("--grok"),
-    /** `--grok-any-model`: hidden from the usage line. Tests and measured runs may use a model below Grok 5. */
+    /** `--grok-any-model`: hidden from the usage line. Tests and measured runs may use a model below Grok 4.7. */
     grokAnyModel: argv.includes("--grok-any-model"),
     port: val("--port") === undefined ? undefined : Number(val("--port")),
     allowOrigins: valAll("--allow-origin"),

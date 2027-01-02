@@ -14,7 +14,8 @@ import os from "node:os";
 import path from "node:path";
 
 export const GROK_MIN_VERSION = "1.0.77";
-export const GROK_MIN_MODEL_MAJOR = 5;
+/** Lowest model this chat runs: major 4, minor 7. A major with no minor counts as minor 0. */
+export const GROK_MIN_MODEL: readonly [number, number] = [4, 7];
 export const GROK_IDLE_MS = 35 * 60 * 1000;
 export const GROK_TURN_MAX_MS = 24 * 60 * 60 * 1000;
 export const GROK_KILL_GRACE_MS = 3000;
@@ -26,7 +27,7 @@ export const GROK_TOO_OLD = "Grok 1.0.77 or newer is needed. Run `grok update`."
 export const GROK_APIKEY_MSG = "Grok is set to use an API key. This bridge runs Grok only on your own Grok subscription. Run `grok login` and sign in with your Grok account.";
 export const GROK_NONE_MSG = "Grok is not signed in. Run `grok login` and sign in with your Grok account.";
 export const GROK_UNREADABLE_MSG = "Grok did not confirm your subscription sign-in. Wait a minute, then try again. If this keeps happening, run `grok login`.";
-export const GROK_NO_MODEL_MSG = "Your Grok account does not have Grok 5 yet. This chat uses Grok from version 5.";
+export const GROK_NO_MODEL_MSG = "Your Grok account does not have Grok 4.7 or newer. This chat uses Grok from version 4.7.";
 export const GROK_WINDOWS_MSG = "Grok is not available in this chat on Windows yet.";
 export const GROK_LIMITS_MSG = "The bridge stopped this turn: Grok did not start with only this chat's tools.";
 export const GROK_GUARD_MSG = "The bridge stopped this turn: Grok tried to use a tool this chat does not allow.";
@@ -634,20 +635,46 @@ export function parseGrokModels(result: unknown): GrokModel[] | null {
   return models;
 }
 
-/** The allowed model marked default, else the first allowed model. null when none of them is allowed. */
+/** Major, then minor. A major with no minor is minor 0. A suffix such as `-beta` or `-build-fast` is not part of the number. null when the id is not `grok-` and digits. */
+export function grokModelVersion(id: string): [number, number] | null {
+  const match = /^grok-(\d+)(?:\.(\d+))?/.exec(id);
+  if (!match) return null;
+  return [Number(match[1]), match[2] === undefined ? 0 : Number(match[2])];
+}
+
+function versionCompare(a: readonly [number, number], b: readonly [number, number]): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  return a[1] - b[1];
+}
+
+/**
+ * The highest allowed version. Among ids with that same major and minor, the one Grok marks default, else the first listed.
+ * null when none of them is allowed. A person who has Grok 5 gets it even when Grok's own default is still 4.7.
+ */
 export function chooseGrokModel(models: readonly GrokModel[] | null, opts: { anyModel: boolean }): string | null {
   if (!models) return null;
   const allowed = models.filter((m) => grokModelAllowed(m.id, opts));
-  return allowed.find((m) => m.default)?.id ?? allowed[0]?.id ?? null;
+  let best: [number, number] | null = null;
+  for (const model of allowed) {
+    const version = grokModelVersion(model.id);
+    if (!version) continue;
+    if (!best || versionCompare(version, best) > 0) best = version;
+  }
+  if (!best) return allowed.find((m) => m.default)?.id ?? allowed[0]?.id ?? null;
+  const same = allowed.filter((model) => {
+    const version = grokModelVersion(model.id);
+    return version !== null && version[0] === best[0] && version[1] === best[1];
+  });
+  return same.find((m) => m.default)?.id ?? same[0]?.id ?? null;
 }
 
-/** True for `grok-<major>` with major >= 5. `anyModel` (tests, and a measured run on 4.7) allows any grok id that matches the token rule. */
+/** True from Grok 4.7 up: major, then minor, as numbers. `anyModel` (tests) allows any grok id that matches the token rule. */
 export function grokModelAllowed(id: string, opts: { anyModel: boolean }): boolean {
   if (!MODEL_ID_RE.test(id) || !id.startsWith("grok-")) return false;
   if (opts.anyModel) return true;
-  const major = /^grok-(\d+)/.exec(id);
-  if (!major) return false;
-  return Number(major[1]) >= GROK_MIN_MODEL_MAJOR;
+  const version = grokModelVersion(id);
+  if (!version) return false;
+  return versionCompare(version, GROK_MIN_MODEL) >= 0;
 }
 
 function metaToolName(update: Record<string, unknown>): string {

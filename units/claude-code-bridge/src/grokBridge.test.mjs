@@ -263,8 +263,17 @@ describe("Grok on the bridge", () => {
     expect(g).toMatchObject({ installed: true, supported: true, account: "apiKey", ready: false, images: false, reason: GROK_APIKEY_MSG });
   });
 
-  itPosix("hello when the account has only Grok 4.x", async () => {
+  itPosix("hello when the account has Grok 4.7 and an older 4", async () => {
     await startBridge({ env: { FAKE_GROK_MODELS: "grok-4.7,grok-4.6" } });
+    const g = await waitGrok();
+    expect(g).toMatchObject({ installed: true, supported: true, account: "grok", ready: true, images: true });
+    expect(g.reason).toBeUndefined();
+    expect(g.models.map((m) => m.id)).toEqual(["grok-4.7"]);
+    expect(g.models.filter((m) => m.default).map((m) => m.id)).toEqual(["grok-4.7"]);
+  });
+
+  itPosix("hello when the account is older than Grok 4.7", async () => {
+    await startBridge({ env: { FAKE_GROK_MODELS: "grok-4.6,grok-4.5" } });
     const g = await waitGrok();
     expect(g).toMatchObject({ installed: true, supported: true, account: "grok", ready: false, models: [], images: false, reason: GROK_NO_MODEL_MSG });
   });
@@ -280,9 +289,8 @@ describe("Grok on the bridge", () => {
     });
     expect(g.reason).toBeUndefined();
     expect(g.checking).toBeUndefined();
-    expect(g.models.filter((m) => m.default).map((m) => m.id)).toEqual(["grok-5-beta"]);
-    expect(g.models.map((m) => m.id)).toEqual(expect.arrayContaining(["grok-5-beta", "grok-5", "grok-10"]));
-    expect(g.models.some((m) => m.id === "grok-4.7")).toBe(false);
+    expect(g.models.filter((m) => m.default).map((m) => m.id)).toEqual(["grok-10"]);
+    expect(g.models.map((m) => m.id)).toEqual(expect.arrayContaining(["grok-5-beta", "grok-5", "grok-4.7", "grok-10"]));
     const cwd = path.join(state, "grok-home", "sessions", "cwd");
     expect(fs.existsSync(cwd)).toBe(true);
     expect(fs.existsSync(path.join(cwd, SESSION))).toBe(false);
@@ -295,16 +303,17 @@ describe("Grok on the bridge", () => {
     const kept = await waitGrok();
     expect(kept.ready).toBe(true);
     expect(kept.reason).toBeUndefined();
-    expect(kept.models.filter((m) => m.default).map((m) => m.id)).toEqual(["grok-5-beta"]);
+    expect(kept.models.filter((m) => m.default).map((m) => m.id)).toEqual(["grok-10"]);
     expect(lines.some((l) => l.startsWith("grok probe failed; the good result"))).toBe(true);
     expect(fs.existsSync(path.join(cwd, SESSION))).toBe(false);
   });
 
-  itPosix("hello with --grok-any-model keeps the account's current model as the one default", async () => {
+  itPosix("hello with --grok-any-model still defaults to the highest version", async () => {
     await startBridge({ anyModel: true });
     const g = await waitGrok();
     expect(g.ready).toBe(true);
-    expect(g.models.filter((m) => m.default).map((m) => m.id)).toEqual(["grok-4.7"]);
+    expect(g.models.filter((m) => m.default).map((m) => m.id)).toEqual(["grok-10"]);
+    expect(g.models.some((m) => m.id === "grok-4.7")).toBe(true);
     expect(g.images).toBe(true);
   });
 
@@ -327,12 +336,12 @@ describe("Grok on the bridge", () => {
     await postResult(first.turnId, call.id, "pine-back");
     await first.done;
     const status = first.events.find((e) => e[0] === "status")[1];
-    expect(status).toEqual({ engine: "grok", account: "grok", tools: ["echo_word"], mcpServers: [{ name: "gilb", tools: 1 }], model: "grok-5-beta" });
+    expect(status).toEqual({ engine: "grok", account: "grok", tools: ["echo_word"], mcpServers: [{ name: "gilb", tools: 1 }], model: "grok-10" });
     const msg = first.events.find((e) => e[0] === "message")[1];
     expect(msg).toMatchObject({
-      role: "assistant", content: "CALLED", model: "grok-5-beta", payer: "person-grok", engine: "grok", sessionId: SESSION,
-      usage: { model: "grok-5-beta", contextWindow: 256000, inputTokens: 3, outputTokens: 4, cacheReadInputTokens: 1 },
-      replyStats: { models: [{ model: "grok-5-beta", inputTokens: 3, outputTokens: 4, cacheReadInputTokens: 1 }] },
+      role: "assistant", content: "CALLED", model: "grok-10", payer: "person-grok", engine: "grok", sessionId: SESSION,
+      usage: { model: "grok-10", contextWindow: 256000, inputTokens: 3, outputTokens: 4, cacheReadInputTokens: 1 },
+      replyStats: { models: [{ model: "grok-10", inputTokens: 3, outputTokens: 4, cacheReadInputTokens: 1 }] },
     });
     expect(msg.usage.cacheCreationInputTokens).toBeUndefined();
     expect(msg.usage.reasoningTokens).toBeUndefined();
@@ -430,7 +439,7 @@ describe("Grok on the bridge", () => {
       [{ engine: "grok", helpers: { writing: "opus" } }, GROK_CHAT_ONLY],
       [{ engine: "grok", helpers: { coding: { engine: "grok", model: "grok-5" } } }, CROSS_CODER_UNKNOWN],
       [{ engine: "grok", model: "gpt-4" }, GROK_MODEL_MSG],
-      [{ engine: "grok", model: "grok-4.7" }, GROK_MODEL_MSG],
+      [{ engine: "grok", model: "grok-4.6" }, GROK_MODEL_MSG],
       [{ engine: "grok", model: "grok-9" }, GROK_MODEL_MSG],
       [{ engine: "grok", model: 1 }, GROK_MODEL_MSG],
       [{ engine: "grok", effort: "ultra" }, GROK_MODEL_MSG],
