@@ -28,7 +28,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_CLAUDE = path.join(HERE, "fake-claude.mjs");
 const FAKE_CODEX = path.join(HERE, "fake-codex.mjs");
 const APP = "http://localhost:5197";
-const NOT_FOUND = "Claude Code (`claude`) was not found. Install it and run `claude auth login`, then run --install again.";
+const NONE_FOUND = "No Claude Code, Codex or Grok was found on this computer. Install the one you want to use and sign in: the Connect window in the app shows the commands. Then run this command again.";
 const CLAUDE_BILLING = "Billing: Claude subscription (checked at every start; never an API key)";
 const CODEX_BILLING = "Billing: ChatGPT subscription, plan plus";
 const APIKEY = "Codex is signed in with an API key. This bridge runs Codex only on your ChatGPT sign-in. Run `codex logout`, then `codex login` and choose Sign in with ChatGPT.";
@@ -510,11 +510,11 @@ describe("serviceInstall either engine", () => {
     });
   });
 
-  test("darwin: Claude missing and Codex not installed is today's sentence, byte for byte", async () => {
-    // Spec: Chat.CodexConnect.EitherEngine — no Codex leaves the not-found refusal unchanged.
+  test("darwin: Claude, Codex and Grok all missing names all three and points at the Connect window", async () => {
+    // Spec: Chat.CodexConnect.EitherEngine — none of the three found is one sentence, also from the Grok page.
     const home = keep(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-either-svc-")));
     const out = await serviceInstall(parseCli(["--install", "--claude", "no-such-claude-bin"]), darwinDeps(home, codexAbsent));
-    expect(out).toEqual({ ok: false, message: NOT_FOUND });
+    expect(out).toEqual({ ok: false, message: NONE_FOUND });
   });
 
   test("darwin: a failed Claude check and no Codex is today's Not installed line, byte for byte", async () => {
@@ -598,11 +598,11 @@ describe("serviceInstall either engine", () => {
     expect(out.message).toContain("Claude Code is not ready on this computer: Claude Code (`claude`) was not found.");
   });
 
-  test("win32: Claude missing and Codex not installed is today's sentence, byte for byte", async () => {
+  test("win32: Claude, Codex and Grok all missing names all three and points at the Connect window", async () => {
     // Spec: Chat.CodexConnect.EitherEngine — the Windows not-found refusal matches the macOS one.
     const w = winWorld({ ...codexAbsent, files: { exists: () => false, read: () => "" } });
     const out = await serviceInstall(parseCli(["--install", "--claude", "no-such-claude-bin"]), w.deps);
-    expect(out).toEqual({ ok: false, message: NOT_FOUND });
+    expect(out).toEqual({ ok: false, message: NONE_FOUND });
   });
 
   test("win32: neither engine ready names both reasons", async () => {

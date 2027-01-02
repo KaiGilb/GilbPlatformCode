@@ -13,6 +13,7 @@ import {
   type ClaudeCodeClient,
   type ClaudeCodeReadback,
 } from "@kaigilb/gilbplatformcode-claude-code-client";
+import { CODEX_INSTALL_UNIX, CODEX_INSTALL_WINDOWS, CODEX_LOGIN_UNIX, CODEX_LOGIN_WINDOWS } from "./ClaudeCodeConnect";
 import { ClaudeCodeConnect, ClaudeCodeRelayButton } from "./index";
 
 const commands = bridgeCommands({ origin: "https://app.example.com", basePath: "/", allowOrigin: "https://app.example.com" });
@@ -98,11 +99,14 @@ describe("ClaudeCodeConnect codex", () => {
         await user.click(screen.getByTestId(`claude-code-tab-${id}`));
         const text = container.textContent ?? "";
         // Spec: Chat.CodexConnect UX-4 — the install line has no comma after Codex (meter: the rendered text contains that sentence)
-        expect(text).toContain(`Codex signed in with your ChatGPT subscription. Install it once in ${place}:`);
-        expect(screen.getByTestId("codex-install")).toHaveTextContent("npm install -g @openai/codex");
+        const unix = id !== "windows";
+        expect(text).toContain(`Codex signed in with your ChatGPT subscription. If it is missing, paste this in ${place}:`);
+        expect(screen.getByTestId("codex-install")).toHaveTextContent(unix ? CODEX_INSTALL_UNIX : CODEX_INSTALL_WINDOWS);
         expect(screen.getByRole("button", { name: "Copy install command" })).toBeInTheDocument();
         expect(text).toContain("Then sign in:");
-        expect(screen.getByTestId("codex-login")).toHaveTextContent("codex login");
+        expect(screen.getByTestId("codex-login")).toHaveTextContent(unix ? CODEX_LOGIN_UNIX : CODEX_LOGIN_WINDOWS);
+        if (unix) expect(text).toContain("Already had Codex? Sign in with codex login.");
+        else expect(text).not.toContain("Already had Codex?");
         expect(screen.getByRole("button", { name: "Copy sign-in command" })).toBeInTheDocument();
         expect(screen.getByTestId("codex-signin-note")).toHaveTextContent(
           "Choose Sign in with ChatGPT. This app runs Codex only on your ChatGPT sign-in, never on an API key.",

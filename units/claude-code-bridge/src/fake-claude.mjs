@@ -258,6 +258,17 @@ process.stdin.on("end", async () => {
     const call = await rpc("tools/call", { name: list.result.tools[0].name, arguments: { q: "x", ...(/AGENTNAME:(\S+)/.exec(prompt) ? { role: /AGENTNAME:(\S+)/.exec(prompt)[1] } : {}), ...(/OLDNAME:(\S+)/.exec(prompt) ? { name: /OLDNAME:(\S+)/.exec(prompt)[1] } : {}), ...(/TASKTEXT:(\S+)/.exec(prompt) ? { task: /TASKTEXT:(\S+)/.exec(prompt)[1] } : {}) } }, 3);
     text = `tool said: ${call.result.content[0].text}`;
   }
+  // CODETOOL: call the bridge's code_write. A Claude turn has no code tools, so the answer is Unknown tool and no file is written.
+  if (prompt.includes("CODETOOL") && url) {
+    const rpc = async (method, params, id) =>
+      (await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) })).json();
+    await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "fake", version: "0" } }, 1);
+    await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
+    const call = await rpc("tools/call", { name: "code_write", arguments: { path: "codetool.txt", content: "no" } }, 4);
+    const err = (call.error && call.error.message) || (call.result && call.result.content && call.result.content[0] && call.result.content[0].text) || "";
+    log({ event: "code-tool", text: String(err).slice(0, 120) });
+    text = `code-tool: ${String(err).slice(0, 80)}`;
+  }
   // READSEQ: two read_record calls and one list_records call, in order (S-E9's reads section).
   if (prompt.includes("READSEQ") && url) {
     const rpc = async (method, params, id) =>

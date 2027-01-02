@@ -460,8 +460,12 @@ export const CODEX_NO_EACH_WRITE = "Codex cannot ask before each change yet: an 
  * A Grok turn is sent only when a fresh hello lists a readable Grok entry with `ready: true`. Anything else refuses before a request that starts work.
  */
 export const GROK_NOT_READY_ON_BRIDGE = "Grok is not ready on your bridge yet. Check that the bridge is running and up to date, then try again.";
-/** A Grok turn is chat only. Code, helpers and delegateCoding are refused with this sentence before any request. */
-export const GROK_NO_CODE = "Grok answers in chat only for now. For code in your folder, use Claude Code or Codex.";
+/** A Grok code turn whose fresh hello does not say `codeTurns: true`. An older bridge, and Windows and Linux, cannot run one, so the page must not start it. */
+export const GROK_CODE_NEEDS_UPDATE = "Grok cannot work in your folder from this bridge. Update the bridge, or use Claude Code or Codex.";
+/** `approval: "each-write"` when this bridge's Grok entry does not list it. Never rewritten to "session": the person asked to be asked. */
+export const GROK_NO_EACH_WRITE = "This bridge cannot let Grok ask before each change. Update the bridge.";
+/** Helpers and `delegateCoding: true` stay off. Grok has no second model for coding, writing or reading. */
+export const GROK_NO_HELPERS = "Grok does the code work itself. It has no separate coding, writing or reading helper.";
 /**
  * Efforts a Grok turn may name. The same five as Claude's {@link EFFORTS}, and not Codex's `ultra`.
  */
@@ -499,7 +503,7 @@ export interface BridgeEngine {
   codeTurns: boolean;
   images: boolean;
   delegateCoding: boolean;
-  /** The approval modes this engine's code turns accept. Always present on a parsed entry: the page never has to guess. Codex is `["session"]` only (PARITY-GAP-EACHWRITE). */
+  /** The approval modes this engine's code turns accept. Always present on a parsed entry: the page never has to guess. Codex is `["session"]` only (an accepted ask would run outside the folder). Grok lists `each-write` only when the hello says so, because the bridge runs Grok's tools. */
   approvals: ("session" | "each-write")[];
   /** Codex only: the `codex` command was found. */
   installed?: boolean;
@@ -1591,7 +1595,7 @@ function boundedText(v: unknown, max: number): string | null {
  */
 /**
  * One hello `engines` entry whose id is grok, or null when a core field is bad.
- * Same bounds as Codex. `codeTurns: true` is read as false: Grok answers in chat only.
+ * Same bounds as Codex. `codeTurns` is kept as the hello says it, so a page can tell a bridge that can run a Grok code turn from one that cannot.
  */
 function readGrokEntry(o: Record<string, unknown>): BridgeEngine | null {
   const name = boundedText(o.name, ENGINE_NAME_MAX);
@@ -1636,7 +1640,7 @@ function readGrokEntry(o: Record<string, unknown>): BridgeEngine | null {
     billing: "grok-subscription",
     models,
     efforts: keepEfforts(o.efforts),
-    codeTurns: false,
+    codeTurns: o.codeTurns,
     images: o.images,
     delegateCoding: o.delegateCoding,
     approvals,
@@ -2981,7 +2985,7 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
   };
 
   /** What a turn's runtime reads from the app: its events, its questions, the texts a tool answer slips in, and the bridge's status. */
-  type RuntimeOpts = Pick<SendClaudeCodeOpts, "onEvent" | "onApproval" | "takeSlipped" | "onBridgeStatus" | "engine"> & { roleModels?: RoleModels };
+  type RuntimeOpts = Pick<SendClaudeCodeOpts, "onEvent" | "onApproval" | "takeSlipped" | "onBridgeStatus" | "engine" | "mode"> & { roleModels?: RoleModels };
   /**
    * The ONE tool runner of a turn: it reads a turn from the bridge (streamBridgeTurn, for the person's turn and for a hand-off's nested turn) and runs a tool call
    * on GilbPlatform as the person (callTool, runHop). sendTurn and attachTurn both build one, so a page that re-attached after a reload runs a call exactly as the page
@@ -3280,8 +3284,9 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         // Spec: Chat.CodexConnect.PagePart.Units — a hand-off stays on its turn's engine.
         const nestedBody: Record<string, unknown> = { prompt: hop.task, system: hop.system, tools: hop.tools, parentTurnId };
         if (typeof callId === "string" && callId !== "") nestedBody.parentCallId = callId;
-        // Bridge 0.10.6: "I relay this nested turn's questions to the person." A hand-off of a Claude code turn then runs with that turn's local tools; the bridge decides, this is only a capability (and a research hop never gets it).
-        if (!research) nestedBody.approvals = 1;
+        // Bridge 0.10.6: "I relay this nested turn's questions to the person." A hand-off of a code turn then runs with that turn's local tools; the bridge decides, this is only a capability (and a research hop never gets it).
+        // A Grok chat hand-off has no folder tools, so it does not offer to relay questions. A Grok code hand-off does, the same way a Codex code hand-off does.
+        if (!research && !(engine === "grok" && opts.mode !== "code")) nestedBody.approvals = 1;
         if (research) nestedBody.web = 1;
         // A role the page named runs on the page's model for it (an OWN key, exact match); every other hand-off carries no model and inherits its parent's.
         // On Codex the map was cut in sendTurn to models the hello lists for Codex, so a Claude name never gets here.
@@ -3350,8 +3355,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     if (engine === "grok") {
       if (opts.model !== undefined && !grokModelOk(opts.model)) throw new ClaudeCodeBridgeError(400, "That model is not allowed.");
       if (opts.effort !== undefined && !(typeof opts.effort === "string" && (GROK_EFFORTS as readonly string[]).includes(opts.effort))) throw new ClaudeCodeBridgeError(400, "That effort is not allowed.");
-      // Chat only. A code turn, a helper, a helper effort, or delegateCoding never starts work, and none of those keys are sent.
-      if (opts.mode === "code" || opts.helpers !== undefined || opts.helperEfforts !== undefined || opts.delegateCoding === true) throw new ClaudeCodeBridgeError(400, GROK_NO_CODE);
+      // A helper would be a second model. Grok does the work itself, so these never start a hello or a turn.
+      if (opts.helpers !== undefined || opts.helperEfforts !== undefined || opts.delegateCoding === true) throw new ClaudeCodeBridgeError(400, GROK_NO_HELPERS);
       if (opts.delegateCoding !== undefined && typeof opts.delegateCoding !== "boolean") throw new ClaudeCodeBridgeError(400, "delegateCoding must be true or false.");
       checkImages(opts.images);
     } else if (engine === "codex") {
@@ -3404,6 +3409,13 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
     // SEC1 F11: a Codex turn needs a bridge whose own hello lists Codex. After the checks of the person's choices (they send nothing), before any request that starts work.
     const codexHello = engine === "codex" ? await requireCodexOnBridge() : undefined;
     const grokHello = engine === "grok" ? await requireGrokOnBridge() : undefined;
+    if (engine === "grok" && opts.mode === "code") {
+      const entry = grokHello?.engines?.find((e) => e.id === "grok");
+      // The ready check already passed. codeTurns is separate: an older bridge, and Windows and Linux, say false, and must not be sent a code turn.
+      if (!entry || entry.codeTurns !== true) throw new ClaudeCodeBridgeError(400, GROK_CODE_NEEDS_UPDATE);
+      // Asked to be asked, and this bridge cannot ask: refuse. Do not send "session" in its place.
+      if (opts.approval === "each-write" && !entry.approvals.includes("each-write")) throw new ClaudeCodeBridgeError(400, GROK_NO_EACH_WRITE);
+    }
     let helpers: PlainHelperMap | undefined = engine === "codex" || engine === "grok" ? undefined : helpersAsked;
     let roleModels = roleModelsAsked;
     if (engine === "codex") {
@@ -3569,7 +3581,8 @@ export function createClaudeCodeClient(config: ClaudeCodeClientConfig): ClaudeCo
         ...(mainModel !== undefined ? { model: mainModel } : {}),
         ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
         ...(opts.images && opts.images.length > 0 ? { images: opts.images.map((im) => ({ mediaType: im.mediaType, data: im.data })) } : {}),
-        ...(codeMode && !(engine === "codex" && helpers?.coding) && (bodyDelegate !== undefined || bodyCodexCoder) ? { delegateCoding: bodyDelegate === true || bodyCodexCoder ? true : bodyDelegate } : {}),
+        // Grok has no coder helper, so a `false` the page passed is not sent either.
+        ...(codeMode && engine !== "grok" && !(engine === "codex" && helpers?.coding) && (bodyDelegate !== undefined || bodyCodexCoder) ? { delegateCoding: bodyDelegate === true || bodyCodexCoder ? true : bodyDelegate } : {}),
         ...(codeMode && opts.gitIdentity ? { gitIdentity: opts.gitIdentity } : {}),
         ...(bodyHelpers && Object.keys(bodyHelpers).length > 0 ? { helpers: bodyHelpers } : {}),
         ...(bodyEfforts ? { helperEfforts: bodyEfforts } : {}),

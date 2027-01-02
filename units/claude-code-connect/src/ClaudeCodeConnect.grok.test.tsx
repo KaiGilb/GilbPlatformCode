@@ -13,6 +13,7 @@ import {
   type ClaudeCodeClient,
   type ClaudeCodeReadback,
 } from "@kaigilb/gilbplatformcode-claude-code-client";
+import { GROK_INSTALL_UNIX, GROK_LOGIN_UNIX } from "./ClaudeCodeConnect";
 import { ClaudeCodeConnect, ClaudeCodeRelayButton } from "./index";
 
 const commands = bridgeCommands({ origin: "https://app.example.com", basePath: "/", allowOrigin: "https://app.example.com" });
@@ -95,16 +96,16 @@ describe("ClaudeCodeConnect grok", () => {
       );
       await user.click(screen.getByTestId("claude-code-tab-mac"));
       let text = container.textContent ?? "";
-      expect(text).toContain("Grok signed in with your Grok subscription. Install it once in Terminal:");
-      expect(screen.getByTestId("grok-install")).toHaveTextContent("curl -fsSL https://x.ai/cli/install.sh | bash");
+      expect(text).toContain("Grok signed in with your Grok subscription. If it is missing, paste this in Terminal:");
+      expect(screen.getByTestId("grok-install")).toHaveTextContent(GROK_INSTALL_UNIX);
       expect(screen.getByRole("button", { name: "Copy install command" })).toBeInTheDocument();
       expect(text).toContain("Then sign in:");
-      expect(screen.getByTestId("grok-login")).toHaveTextContent("grok login");
+      expect(screen.getByTestId("grok-login")).toHaveTextContent(GROK_LOGIN_UNIX);
       expect(screen.getByRole("button", { name: "Copy sign-in command" })).toBeInTheDocument();
       expect(screen.getByTestId("grok-signin-note")).toHaveTextContent(
         "Sign in with your Grok account. This app runs Grok only on your own Grok subscription, never on an API key.",
       );
-      expect(screen.getByTestId("grok-version")).toHaveTextContent("This chat uses Grok from version 4.7.");
+      expect(screen.getByTestId("grok-version")).toHaveTextContent("This chat uses the model Grok 4.7 or newer.");
       expect(text).toContain("It is billed to your Grok subscription, and your turns stay on your computer.");
       expect(text).toContain("Firefox cannot connect to Grok yet.");
       expect(text).toContain("In Safari, Grok uses a small bridge window");
@@ -114,7 +115,7 @@ describe("ClaudeCodeConnect grok", () => {
 
       await user.click(screen.getByTestId("claude-code-tab-linux"));
       text = container.textContent ?? "";
-      expect(text).toContain("Grok signed in with your Grok subscription. Install it once in terminal:");
+      expect(text).toContain("Grok signed in with your Grok subscription. If it is missing, paste this in terminal:");
       expect(screen.getByTestId("grok-install")).toBeInTheDocument();
       expect(screen.getByTestId("claude-code-node-check")).toBeInTheDocument();
 

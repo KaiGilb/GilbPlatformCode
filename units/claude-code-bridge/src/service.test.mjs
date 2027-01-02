@@ -164,7 +164,7 @@ describe("--install, --uninstall", () => {
   });
 
   it("refuses when claude cannot be found, and off macOS, Linux and Windows", async () => {
-    expect((await serviceInstall(parseCli(["--install", "--claude", "no-such-claude-bin"]), deps())).message).toMatch(/not found/);
+    expect((await serviceInstall(parseCli(["--install", "--claude", "no-such-claude-bin"]), deps())).message).toBe("No Claude Code, Codex or Grok was found on this computer. Install the one you want to use and sign in: the Connect window in the app shows the commands. Then run this command again.");
     expect((await serviceInstall(parseCli(["--install", "--claude", FAKE]), deps({ platform: "freebsd" }))).message).toMatch(/macOS, Linux and Windows only/);
   });
 

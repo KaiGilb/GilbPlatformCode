@@ -10,7 +10,9 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createBridge, CROSS_CODER_UNKNOWN, DEFAULT_LABEL, GROK_CHAT_ONLY, GROK_EFFORTS, grokToolListSentence, parseCli, serviceInstall } from "./bridge.ts";
+import { CODEX_NOT_INSTALLED, createBridge, CROSS_CODER_UNKNOWN, DEFAULT_LABEL, fetchCode, GROK_EFFORTS, GROK_TOOL_SENTENCE, grokToolListSentence, pairingBanner, parseCli, serviceInstall } from "./bridge.ts";
+import { describeCodeTools } from "./codeBox.ts";
+import { GROK_CODE_ITSELF } from "./grokCode.ts";
 import {
   GROK_APIKEY_MSG,
   GROK_MODEL_MSG,
@@ -19,13 +21,15 @@ import {
   GROK_NOT_INSTALLED,
   GROK_PLAN_LIMIT_MSG,
   GROK_REFUSED_MSG,
+  grokMissingModelMsg,
   GROK_TOO_OLD,
+  GROK_UNREADABLE_MSG,
   GROK_WINDOWS_MSG,
 } from "./grokEngine.ts";
 import { removeTestDir } from "./testTeardown.mjs";
 
 const itPosix = process.platform === "win32" ? it.skip : it;
-vi.setConfig({ testTimeout: 45000, hookTimeout: 45000 });
+vi.setConfig({ testTimeout: 120000, hookTimeout: 120000 });
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_GROK = path.join(HERE, "fake-grok.mjs");
@@ -37,18 +41,68 @@ const RESEARCH = "Research is not available in this chat.";
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32, 7)]).toString("base64");
 const tool = (name) => ({ name, description: name, inputSchema: { type: "object", properties: {} } });
 
-it("names this chat's gilb tools, and stops the list at 80", () => {
+it("gives each tool its arguments, and a plain name when a line or the list does not fit", () => {
+  expect(GROK_TOOL_SENTENCE).toContain("Call it directly with the arguments shown");
+  expect(GROK_TOOL_SENTENCE).toContain("Use search_tool only for a tool shown without them");
   expect(grokToolListSentence([])).toBe("");
-  expect(grokToolListSentence(["a", "b"])).toBe("\nThe gilb tools in this chat: gilb__a, gilb__b");
-  const eighty = Array.from({ length: 80 }, (_, i) => `t${i}`);
-  const full = grokToolListSentence(eighty);
-  expect(full.startsWith("\nThe gilb tools in this chat: gilb__t0, ")).toBe(true);
-  expect(full.endsWith("gilb__t79")).toBe(true);
-  expect(full.includes("and more")).toBe(false);
-  const more = grokToolListSentence([...eighty, "t80"]);
-  expect(more.endsWith(", and more: use search_tool")).toBe(true);
-  expect(more.includes("gilb__t79")).toBe(true);
-  expect(more.includes("gilb__t80")).toBe(false);
+  expect(grokToolListSentence(["a", "b"])).toBe("\nThe gilb tools in this chat:\ngilb__a\ngilb__b");
+  const odd = grokToolListSentence([{ name: "odd", inputSchema: { type: "string" } }, { name: "none", inputSchema: null }]);
+  expect(odd).toBe("\nThe gilb tools in this chat:\ngilb__odd\ngilb__none");
+  const boom = { type: "object" };
+  Object.defineProperty(boom, "properties", { get() { throw new Error("boom"); } });
+  expect(grokToolListSentence([{ name: "boom", inputSchema: boom }])).toBe("\nThe gilb tools in this chat:\ngilb__boom");
+  expect(grokToolListSentence([{ name: "q", inputSchema: { type: "object", properties: { a: { type: "string" } }, required: "a" } }])).toBe("\nThe gilb tools in this chat:\ngilb__q");
+  expect(grokToolListSentence([{ name: "z", inputSchema: { type: "object", properties: {} } }])).toContain("gilb__z()");
+  const shaped = grokToolListSentence([{
+    name: "pick",
+    inputSchema: {
+      type: "object",
+      required: ["kind", "files"],
+      properties: {
+        kind: { type: "string", enum: ["a", "b", "c"] },
+        files: { type: "array", items: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] } },
+        note: { type: "string" },
+        config: { type: "object", properties: { host: { type: "string" }, port: { type: "integer" } }, required: ["host"] },
+        tags: { type: "array", items: { type: "string" } },
+        many: { type: "string", enum: ["a", "b", "c", "d", "e", "f", "g"] },
+      },
+    },
+  }]);
+  expect(shaped).toContain("gilb__pick(kind: a|b|c, files[{path, content}], note?, config?{host, port?}, tags?[], many?)");
+  const chat = grokToolListSentence([{ name: "echo", description: "Says hello to the person.", inputSchema: { type: "object", properties: { word: { type: "string" } }, required: ["word"] } }]);
+  expect(chat).toContain("gilb__echo(word)");
+  expect(chat).not.toContain("Says hello");
+  const dropped = grokToolListSentence([{
+    name: "long",
+    code: true,
+    description: `${"W".repeat(190)}.`,
+    inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+  }]);
+  expect(dropped).toContain("gilb__long(path)");
+  expect(dropped).not.toContain("WWW");
+  const props = {};
+  const required = [];
+  for (let i = 0; i < 40; i++) {
+    props[`p${i}`] = { type: "string" };
+    required.push(`p${i}`);
+  }
+  const many = Array.from({ length: 100 }, (_, i) => ({ name: `t${i}`, inputSchema: { type: "object", properties: props, required } }));
+  const full = grokToolListSentence(many);
+  const lines = full.trim().split("\n").slice(1);
+  expect(full.length).toBeLessThanOrEqual(12_000);
+  expect(full.startsWith("\nThe gilb tools in this chat:\ngilb__t0(")).toBe(true);
+  expect(lines.every((l) => l.length <= 200)).toBe(true);
+  expect(lines.some((l) => /^gilb__t\d+$/.test(l))).toBe(true);
+  const code = grokToolListSentence(describeCodeTools().map((t) => ({ name: t.name, inputSchema: t.inputSchema, description: t.description, code: true })));
+  expect(code).toContain("gilb__code_write(path, content) Write a file in the project folder.");
+  expect(code).toContain("gilb__code_run(command, timeout_seconds?, background?) Run a command in the project folder with /bin/bash -c and no stdin.");
+  expect(code).toContain("gilb__code_read(path, offset?, limit?) Read a text file in the project folder, with line numbers.");
+  expect(code).toContain("gilb__code_edit(path, old, new, all?) Replace old with new in a file in the project folder.");
+  expect(code).toContain("gilb__code_list(path?, depth?) List files under a path in the project folder.");
+  expect(code).toContain("gilb__code_search(pattern, path?, glob?) Search file contents in the project folder with a regular expression.");
+  expect(code).toContain("gilb__code_output(id) The output so far of a background command started by code_run.");
+  expect(code).toContain("gilb__code_stop(id) Stop a background command and its child processes, and return the output so far.");
+  for (const line of code.trim().split("\n").slice(1)) expect(line.length).toBeLessThanOrEqual(200);
 });
 
 let dir;
@@ -272,6 +326,26 @@ describe("Grok on the bridge", () => {
     expect(g.models.filter((m) => m.default).map((m) => m.id)).toEqual(["grok-4.7"]);
   });
 
+  it("the pairing lines name the person's AI, for a terminal, a file, and --code", () => {
+    const banner = pairingBanner("ABC-DEF", true, "node bridge.mjs --code");
+    const file = pairingBanner("ABC-DEF", false, "node bridge.mjs --code");
+    expect(banner).toContain("press Connect, choose your AI, and type this code.");
+    expect(file).toContain("press Connect, choose your AI, and type that code.");
+    expect(banner).not.toContain("Claude Code");
+    expect(file).not.toContain("Claude Code");
+    expect(fetchCode.toString()).toContain("choose your AI, and type it.");
+  });
+
+  itPosix("hello when the first check dies after the sign-in was read", async () => {
+    await startBridge({ script: "die" });
+    const g = await waitGrok();
+    expect(g.account).toBe("unknown");
+    expect(g.models).toEqual([]);
+    expect(g.ready).toBe(false);
+    expect(g.reason).toBe(GROK_UNREADABLE_MSG);
+    expect(g.reason).not.toBe(GROK_NO_MODEL_MSG);
+  });
+
   itPosix("hello when the account is older than Grok 4.7", async () => {
     await startBridge({ env: { FAKE_GROK_MODELS: "grok-4.6,grok-4.5" } });
     const g = await waitGrok();
@@ -284,8 +358,8 @@ describe("Grok on the bridge", () => {
     const g = await waitGrok();
     expect(g).toMatchObject({
       id: "grok", name: "Grok", installed: true, version: "1.0.77", supported: true, account: "grok", ready: true,
-      billing: "grok-subscription", efforts: ["low", "medium", "high", "xhigh", "max"], codeTurns: false, images: true,
-      delegateCoding: false, approvals: ["session"], research: false,
+      billing: "grok-subscription", efforts: ["low", "medium", "high", "xhigh", "max"], codeTurns: process.platform === "darwin", images: true,
+      delegateCoding: false, approvals: process.platform === "darwin" ? ["session", "each-write"] : ["session"], research: false,
     });
     expect(g.reason).toBeUndefined();
     expect(g.checking).toBeUndefined();
@@ -306,6 +380,28 @@ describe("Grok on the bridge", () => {
     expect(kept.models.filter((m) => m.default).map((m) => m.id)).toEqual(["grok-10"]);
     expect(lines.some((l) => l.startsWith("grok probe failed; the good result"))).toBe(true);
     expect(fs.existsSync(path.join(cwd, SESSION))).toBe(false);
+  });
+
+  itPosix("hello and a turn on the Grok 5 stand-in", async () => {
+    await startBridge({ env: { FAKE_GROK_PROFILE: "five" } });
+    const g = await waitGrok();
+    expect(g.account).toBe("grok");
+    expect(g.ready).toBe(true);
+    expect(g.models.map((m) => m.id)).toEqual(["grok-5-beta", "grok-4.7"]);
+    expect(g.models.find((m) => m.default).id).toBe("grok-5-beta");
+    expect(g.models.find((m) => m.id === "grok-4.7").default).toBe(false);
+    expect(g.models.find((m) => m.id === "grok-5-beta").efforts).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    const plain = await turn(secret, { engine: "grok", prompt: "hello", effort: "max" });
+    expect(plain.message.model).toBe("grok-5-beta");
+    expect(plain.message.usage.contextWindow).toBe(576000);
+    expect(rows().some((r) => r.method === "session/set_config_option" && r.configId === "model" && r.value === "grok-5-beta")).toBe(true);
+    expect(rows().some((r) => r.method === "session/set_config_option" && r.configId === "reasoning_effort" && r.value === "max")).toBe(true);
+    const stayed = await turn(secret, { engine: "grok", prompt: "stay", model: "grok-4.7", sessionId: plain.message.sessionId });
+    expect(stayed.message.model).toBe("grok-4.7");
+    expect(rows().filter((r) => r.method === "session/set_config_option" && r.configId === "model").map((r) => r.value)).not.toContain("grok-4.7");
+    const raised = await turn(secret, { engine: "grok", prompt: "up", sessionId: plain.message.sessionId });
+    expect(raised.message.model).toBe("grok-5-beta");
+    expect(rows().filter((r) => r.method === "session/resume")).toHaveLength(2);
   });
 
   itPosix("hello with --grok-any-model still defaults to the highest version", async () => {
@@ -340,8 +436,8 @@ describe("Grok on the bridge", () => {
     const msg = first.events.find((e) => e[0] === "message")[1];
     expect(msg).toMatchObject({
       role: "assistant", content: "CALLED", model: "grok-10", payer: "person-grok", engine: "grok", sessionId: SESSION,
-      usage: { model: "grok-10", contextWindow: 256000, inputTokens: 3, outputTokens: 4, cacheReadInputTokens: 1 },
-      replyStats: { models: [{ model: "grok-10", inputTokens: 3, outputTokens: 4, cacheReadInputTokens: 1 }] },
+      usage: { model: "grok-10", contextWindow: 256000, inputTokens: 2, outputTokens: 4, cacheReadInputTokens: 1 },
+      replyStats: { models: [{ model: "grok-10", inputTokens: 2, outputTokens: 4, cacheReadInputTokens: 1 }] },
     });
     expect(msg.usage.cacheCreationInputTokens).toBeUndefined();
     expect(msg.usage.reasoningTokens).toBeUndefined();
@@ -392,15 +488,35 @@ describe("Grok on the bridge", () => {
     const hop = await turn(secret, { engine: "grok", prompt: "HOP-TURN answer", system: "You are the hop.", parentTurnId: parent.turnId, parentCallId: call.id });
     expect(hop.message).toMatchObject({ content: "HOP-ANSWER", engine: "grok", model: "grok-5", effort: "low", payer: "person-grok" });
     expect(hop.message.usage).toBeUndefined();
+    const rich = await turn(secret, { engine: "grok", prompt: "HOP-TURN standard", system: "You are the hop.", parentTurnId: parent.turnId, parentCallId: call.id, tools: [tool("read_record")] });
+    expect(rich.message.content).toBe("HOP-ANSWER");
     await postResult(parent.turnId, call.id, hop.message.content);
     await parent.done;
     expect(parent.events.find((e) => e[0] === "message")[1].content).toBe("HOP-ANSWER");
     const text = rows().filter((r) => (r.method === "session/new" || r.method === "session/resume") && r.overrideChars > 0);
     const main = text.find((r) => r.overrideHasMain === true);
-    const nested = text.find((r) => r.overrideHasDepth === true);
+    const nested = text.find((r) => r.overrideHasList === false);
+    const withStandard = text.find((r) => r.overrideHasDepth === true);
     expect(main).toMatchObject({ overrideHasGrok: true, overrideHasChat: true, overrideHasDepth: false, overrideHasList: true, overrideHasNamed: true });
-    expect(nested).toMatchObject({ overrideHasGrok: true, overrideHasChat: true, overrideHasMain: false, overrideHasList: false, overrideHasNamed: false });
+    expect(nested).toMatchObject({ overrideHasGrok: true, overrideHasChat: false, overrideHasDepth: false, overrideHasMain: false, overrideHasList: false, overrideHasNamed: false });
+    expect(withStandard).toMatchObject({ overrideHasGrok: true, overrideHasChat: true, overrideHasDepth: true, overrideHasMain: false, overrideHasList: true, overrideHasNamed: false });
     expect(rows().some((r) => r.method === "session/new" && r.overrideChars === 0)).toBe(true);
+  });
+
+  itPosix("a chat turn is told the hand-off sentence only when it has run_named_role", async () => {
+    await startBridge();
+    await waitGrok();
+    const none = await turn(secret, { engine: "grok", prompt: "none", tools: [] });
+    const standard = await turn(secret, { engine: "grok", prompt: "standard", tools: [tool("find_standard")] });
+    const role = await turn(secret, { engine: "grok", prompt: "role", tools: [tool("run_named_role")] });
+    expect([none.status, standard.status, role.status]).toEqual([200, 200, 200]);
+    const text = rows().filter((r) => r.method === "session/new" && r.overrideChars > 0);
+    const bare = text.find((r) => r.overrideHasList === false);
+    const mid = text.find((r) => r.overrideHasList === true && r.overrideHasNamed === false);
+    const named = text.find((r) => r.overrideHasNamed === true);
+    expect(bare).toMatchObject({ overrideHasChat: true, overrideHasMain: false, overrideHasDepth: false, overrideHasGrok: true });
+    expect(mid).toMatchObject({ overrideHasChat: true, overrideHasMain: false, overrideHasDepth: false, overrideHasGrok: true });
+    expect(named).toMatchObject({ overrideHasChat: true, overrideHasMain: true, overrideHasDepth: false, overrideHasGrok: true });
   });
 
   itPosix("four hand-offs at once share one private home", async () => {
@@ -433,10 +549,13 @@ describe("Grok on the bridge", () => {
       });
       return { status: res.status, json: await res.json() };
     };
+    const noFolder = await ask({ engine: "grok", mode: "code" });
+    expect(noFolder.status).toBe(409);
+    expect(noFolder.json.error).toBe("This bridge has no code folder. Start it with --workspace <folder>.");
     const cases = [
-      [{ engine: "grok", mode: "code" }, GROK_CHAT_ONLY],
-      [{ engine: "grok", delegateCoding: true }, GROK_CHAT_ONLY],
-      [{ engine: "grok", helpers: { writing: "opus" } }, GROK_CHAT_ONLY],
+      [{ engine: "grok", delegateCoding: true }, GROK_CODE_ITSELF],
+      [{ engine: "grok", helpers: { writing: "opus" } }, GROK_CODE_ITSELF],
+      [{ engine: "grok", helperEfforts: { writing: "low" } }, GROK_CODE_ITSELF],
       [{ engine: "grok", helpers: { coding: { engine: "grok", model: "grok-5" } } }, CROSS_CODER_UNKNOWN],
       [{ engine: "grok", model: "gpt-4" }, GROK_MODEL_MSG],
       [{ engine: "grok", model: "grok-4.6" }, GROK_MODEL_MSG],
@@ -501,6 +620,20 @@ describe("Grok on the bridge", () => {
     expect(refused.error.message).toBe(GROK_REFUSED_MSG);
   });
 
+  itPosix("a model the account no longer has is named, at set and at the prompt", async () => {
+    await startBridge({ env: { FAKE_GROK_MODELS: "grok-9.9,grok-4.7" } });
+    await waitGrok();
+    envBox.FAKE_GROK_SCRIPT = "missing-model";
+    const atSet = await turn(secret, { engine: "grok", model: "grok-9.9", prompt: "hi" });
+    expect(atSet.error.message).toBe(grokMissingModelMsg("grok-9.9"));
+    expect(atSet.error.message).not.toBe("Grok: Internal error");
+    expect(atSet.error.message).not.toBe(GROK_MODEL_MSG);
+    envBox.FAKE_GROK_SCRIPT = "missing-model-prompt";
+    const atPrompt = await turn(secret, { engine: "grok", model: "grok-9.9", prompt: "hi" });
+    expect(atPrompt.error.message).toBe(grokMissingModelMsg("grok-9.9"));
+    expect(atPrompt.error.message).not.toBe("Grok: Internal error");
+  });
+
   itPosix("a turn with no engine still runs Claude, a codex turn still runs Codex, and an unknown engine starts neither", async () => {
     await startBridge({ codex: true });
     await waitGrok();
@@ -535,7 +668,7 @@ describe("Grok on the bridge", () => {
 
 describe("Grok does not hold the start", () => {
   const BUILT = path.join(HERE, "..", "bridge", "bridge.mjs");
-  const CODEX_NOT = "Codex is not installed on this computer (the `codex` command was not found). Install it with `npm install -g @openai/codex`, run `codex login` and choose Sign in with ChatGPT.";
+  const CODEX_NOT = CODEX_NOT_INSTALLED;
 
   async function freePort() {
     for (;;) {

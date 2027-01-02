@@ -228,11 +228,12 @@ describe("point 5: the line that installs Claude Code, and how to open Terminal"
     fireEvent.click(tab("windows"));
     expect(screen.queryByTestId("claude-code-mac-open")).not.toBeInTheDocument();
   });
-  it("Windows does not get the curl line (it keeps its own setup-page text), and the Codex setup does not get it", () => {
+  it("Windows shows Anthropic's PowerShell line, not the curl line, and the Codex setup does not get the Claude line", () => {
     const { c } = stub(async () => false);
     const a = mount(c);
     fireEvent.click(tab("windows"));
-    expect(screen.queryByTestId("claude-code-install-claude")).not.toBeInTheDocument();
+    expect(screen.getByTestId("claude-code-install-claude").textContent).toBe("irm https://claude.ai/install.ps1 | iex");
+    expect(screen.queryByText(CLAUDE_INSTALL_UNIX)).not.toBeInTheDocument();
     a.unmount();
     mount(c, { engine: "codex" });
     expect(screen.queryByTestId("claude-code-install-claude")).not.toBeInTheDocument();
@@ -245,7 +246,7 @@ describe("point 6: Linux says truthfully what the Always On install needs", () =
     mount(c);
     fireEvent.click(tab("linux"));
     const p = screen.getByTestId("claude-code-linux-sandbox").textContent!;
-    expect(p).toContain("Option Always On needs two helper programs, bubblewrap and socat, and does not install without them.");
+    expect(p).toContain("First install three small programs. Option Always On does not install without them.");
     const one = screen.getByRole("group", { name: "1 · Before you start" });
     expect(one).toHaveTextContent("Option One Session starts without them: chat works, but code chats stop.");
     expect(one).not.toHaveTextContent("Without them chat works");

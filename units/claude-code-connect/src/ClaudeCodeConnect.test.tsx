@@ -3,7 +3,7 @@ import { render, screen, within, fireEvent, act, waitFor } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { bridgeCommands, createClaudeCodeClient, type ClaudeCodeReadback } from "@kaigilb/gilbplatformcode-claude-code-client";
 import { ClaudeCodeConnect, ClaudeCodeBadge, ClaudeCodeRelayButton, SUPPORTED_BROWSERS, NOT_YET_BROWSERS } from "./index";
-import { defaultSystem, isRelayBrowser, isBraveBrowser, NODE_INSTALL_MAC, SANDBOX_INSTALL_LINUX } from "./ClaudeCodeConnect";
+import { CLAUDE_INSTALL_UNIX, CLAUDE_INSTALL_WINDOWS, CLAUDE_LOGIN, CODEX_INSTALL_UNIX, CODEX_INSTALL_WINDOWS, CODEX_LOGIN_UNIX, CODEX_LOGIN_WINDOWS, defaultSystem, GROK_INSTALL_UNIX, GROK_LOGIN_UNIX, isRelayBrowser, isBraveBrowser, NODE_INSTALL_MAC, NODE_INSTALL_WINDOWS, SANDBOX_INSTALL_LINUX } from "./ClaudeCodeConnect";
 
 const PRINCIPAL = "https://pelle.example/base";
 let fetchMock: ReturnType<typeof vi.fn>;
@@ -355,8 +355,11 @@ describe("<ClaudeCodeConnect> system tabs CM3", () => {
     await user.click(tab("linux"));
     const one = screen.getByRole("group", { name: "1 · Before you start" });
     expect(within(one).getByTestId("claude-code-linux-sandbox-command").textContent).toBe(SANDBOX_INSTALL_LINUX);
-    expect(SANDBOX_INSTALL_LINUX).toBe("sudo apt-get install -y bubblewrap socat");
-    expect(one).toHaveTextContent("Other systems install the same two programs their own way.");
+    expect(SANDBOX_INSTALL_LINUX).toBe("sudo apt-get install -y curl bubblewrap socat");
+    expect(one).toHaveTextContent("First install three small programs. Option Always On does not install without them.");
+    expect(one).toHaveTextContent("Other systems install the same programs their own way.");
+    const list = one.querySelector(".gcc-list")!;
+    expect(within(one).getByTestId("claude-code-linux-sandbox-command").compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(within(one).getByTestId("claude-code-linux-sandbox-copy")).toHaveTextContent("Copy");
     await user.click(tab("windows"));
     expect(screen.queryByTestId("claude-code-linux-sandbox-command")).not.toBeInTheDocument();
@@ -387,6 +390,29 @@ describe("<ClaudeCodeConnect> system tabs CM3", () => {
     expect(screen.getByLabelText("Pairing code")).toHaveValue("K7F");
     await user.click(tab("mac"));
     expect(screen.getByLabelText("Pairing code")).toHaveValue("K7F");
+  });
+});
+
+describe("copy boxes on the first screen, in the order shown", () => {
+  const cases = [
+    ["claude", "mac", [CLAUDE_INSTALL_UNIX, CLAUDE_LOGIN, "node --version", NODE_INSTALL_MAC, commands.install]],
+    ["claude", "windows", [CLAUDE_INSTALL_WINDOWS, CLAUDE_LOGIN, "node --version", NODE_INSTALL_WINDOWS, commands.windows.install]],
+    ["claude", "linux", [SANDBOX_INSTALL_LINUX, CLAUDE_INSTALL_UNIX, CLAUDE_LOGIN, "node --version", commands.install, commands.start]],
+    ["codex", "mac", ["node --version", NODE_INSTALL_MAC, CODEX_INSTALL_UNIX, CODEX_LOGIN_UNIX, commands.install]],
+    ["codex", "windows", ["node --version", NODE_INSTALL_WINDOWS, CODEX_INSTALL_WINDOWS, CODEX_LOGIN_WINDOWS, commands.windows.install]],
+    ["codex", "linux", [SANDBOX_INSTALL_LINUX, "node --version", CODEX_INSTALL_UNIX, CODEX_LOGIN_UNIX, commands.install, commands.start]],
+    ["grok", "mac", ["node --version", NODE_INSTALL_MAC, GROK_INSTALL_UNIX, GROK_LOGIN_UNIX, commands.install]],
+    ["grok", "windows", ["node --version", NODE_INSTALL_WINDOWS, commands.windows.install]],
+    ["grok", "linux", [SANDBOX_INSTALL_LINUX, "node --version", GROK_INSTALL_UNIX, GROK_LOGIN_UNIX, commands.install, commands.start]],
+  ] as const;
+
+  it.each(cases)("%s on %s", async (engine, sys, expected) => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <ClaudeCodeConnect engine={engine} relayBrowser={false} client={client()} commands={commands} onConnected={() => {}} />,
+    );
+    await user.click(screen.getByTestId(`claude-code-tab-${sys}`));
+    expect([...container.querySelectorAll(".gcc-cmd__code")].map((el) => el.textContent)).toEqual([...expected]);
   });
 });
 
@@ -1133,8 +1159,10 @@ describe("<ClaudeCodeConnect> Windows tab", () => {
     const one = screen.getByRole("group", { name: "1 · Before you start" });
     expect(screen.getByTestId("claude-code-windows-browser").textContent).toBe("Use Chrome on Windows. Edge and Brave use the same engine as Chrome but have not been tried on Windows yet.");
     expect(screen.getByTestId("claude-code-windows-open").textContent).toBe("You will paste commands into PowerShell. To open it: press the Windows key, type PowerShell, and press Enter.");
-    expect(one).toHaveTextContent("Claude Code for Windows, signed in with your Claude subscription. Install it from Anthropic's setup page (code.claude.com/docs/en/setup), then sign in once in PowerShell:");
-    expect(within(one).getByRole("link", { name: "code.claude.com/docs/en/setup" })).toHaveAttribute("href", "https://code.claude.com/docs/en/setup");
+    expect(one).toHaveTextContent("Claude Code for Windows, signed in with your Claude subscription. If it is missing, paste this in PowerShell:");
+    expect(screen.getByTestId("claude-code-install-claude").textContent).toBe(CLAUDE_INSTALL_WINDOWS);
+    expect(one).toHaveTextContent("When it finishes, open a new PowerShell window and sign in:");
+    expect(within(one).getByRole("link", { name: "Or see Anthropic's setup page" })).toHaveAttribute("href", "https://code.claude.com/docs/en/setup");
     expect(one).toHaveTextContent("Node.js 18 or newer, the free program that runs the bridge. To check, type this in PowerShell; it should show v18 or higher:");
     expect(one).toHaveTextContent("If it is missing, paste this in PowerShell:");
     expect(one).toHaveTextContent("Then close and reopen PowerShell and check again with node --version. Or get it from nodejs.org (choose the LTS Windows installer).");
@@ -1147,7 +1175,9 @@ describe("<ClaudeCodeConnect> Windows tab", () => {
     expect(screen.queryByTestId("claude-code-supported-browsers")).not.toBeInTheDocument();
     expect(screen.getByRole("tabpanel")).not.toHaveTextContent("Terminal");
     await user.click(within(one).getByRole("button", { name: "Copy sign-in command" }));
-    expect(writeText).toHaveBeenCalledWith("claude auth login");
+    expect(writeText).toHaveBeenCalledWith(CLAUDE_LOGIN);
+    await user.click(within(one).getByRole("button", { name: "Copy Claude Code install command" }));
+    expect(writeText).toHaveBeenLastCalledWith(CLAUDE_INSTALL_WINDOWS);
   });
 
   it("section 2 shows the Windows install and start commands, and Copy copies them", async () => {

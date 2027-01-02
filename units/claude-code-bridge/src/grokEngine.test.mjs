@@ -134,7 +134,7 @@ it("exports the sentences and the limits", () => {
   expect(G.GROK_KILL_GRACE_MS).toBe(3000);
   expect(G.GROK_LINE_MAX).toBe(16 * 1024 * 1024);
   expect(G.GROK_MCP_OUTPUT_MAX).toBe(400_000);
-  expect(G.GROK_NOT_INSTALLED).toBe("Grok is not installed on this computer (the `grok` command was not found). Install Grok Build, run `grok login`, then try again.");
+  expect(G.GROK_NOT_INSTALLED).toBe("Grok is not installed on this computer (the `grok` command was not found). Install it and sign in: the Connect window in the app shows the commands for your computer.");
   expect(G.GROK_TOO_OLD).toBe("Grok 1.0.77 or newer is needed. Run `grok update`.");
   expect(G.GROK_APIKEY_MSG).toBe("Grok is set to use an API key. This bridge runs Grok only on your own Grok subscription. Run `grok login` and sign in with your Grok account.");
   expect(G.GROK_NONE_MSG).toBe("Grok is not signed in. Run `grok login` and sign in with your Grok account.");
@@ -418,7 +418,7 @@ itPosix("each sign-in sentence is its own result, and a key does not start a chi
 
   const unknown = await probe({ FAKE_GROK_SIGNIN: "garbage" });
   expect(unknown.result.signIn).toBe("unknown");
-  expect(unknown.result.reason).toBe(G.GROK_UNREADABLE_MSG);
+  expect(unknown.result.reason).toBe("This bridge does not know Grok 1.0.77 yet. Update the bridge.");
   expect(unknown.rows.some((r) => r.argv && r.argv.includes("agent"))).toBe(false);
 });
 
@@ -691,6 +691,9 @@ itPosix("max tokens keeps the text, a cancel stop does not, and an empty end has
   expect((await turn({ FAKE_GROK_SCRIPT: "max-turn" })).result.answer).toBe("SOME");
   expect((await turn({ FAKE_GROK_SCRIPT: "cancelled" })).result.error).toBe(G.GROK_NO_ANSWER_MSG);
   expect((await turn({ FAKE_GROK_SCRIPT: "empty" })).result.error).toBe(G.GROK_NO_ANSWER_MSG);
+  const unknownStop = await turn({ FAKE_GROK_SCRIPT: "unknown-stop" });
+  expect(unknownStop.result.answer).toBeUndefined();
+  expect(unknownStop.result.error).toBe("This bridge does not know the Grok stop hook_blocked yet. Update the bridge.");
 });
 
 itPosix("any other error is prefixed, stripped of paths, and cut at 500", async () => {
@@ -858,6 +861,10 @@ itPosix("a real call reaches the gilb url it was given", async () => {
 itPosix("a child that dies, and a grandchild, are both gone", async () => {
   const dead = await turn({ FAKE_GROK_SCRIPT: "die" });
   expect(dead.result.error).toBe("Grok: exited");
+  const why = await turn({ FAKE_GROK_SCRIPT: "die-why" });
+  expect(why.result.error).toBe("Grok: bad CPU type in executable");
+  expect(why.result.error).not.toContain("/tmp");
+  expect(why.result.error).not.toContain("grok-not-real");
   const kid = await turn({ FAKE_GROK_CHILD: "1" });
   expect(kid.result.answer).toBe("OK.");
   const child = kid.rows.find((r) => r.event === "child");

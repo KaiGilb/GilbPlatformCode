@@ -134,10 +134,12 @@ function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_G
       return "";
     }
     if (!SETTING_GRANTS_KEEP.has(from)) throw new Error(`setting grants inline: ${srcName}.ts imports "${from}", which the build cannot inline (only fs, path, crypto, zlib, http, child_process, dns, https, net, os, string_decoder)`);
-    if (srcName === "researchWeb" || srcName === "codexWeb") {
-      // researchWeb.ts and codexWeb.ts use named imports (createHash, request as httpRequest, appendFileSync, ...) that bridge.ts does not have in scope. Each becomes a destructuring of a
-      // hoisted default import with a private name, so no name leaks into the bridge's scope and the copied connector code stays byte-identical. Each file has its own alias prefix.
-      const alias = (srcName === "codexWeb" ? "__cw_" : "__rw_") + from.replace(/^node:/, "").replace(/\W/g, "_");
+    if (srcName === "researchWeb" || srcName === "codexWeb" || srcName === "codeBox") {
+      // researchWeb.ts and codexWeb.ts use named imports (createHash, request as httpRequest, appendFileSync, ...) that bridge.ts does not have in scope. codeBox.ts does too
+      // (spawnSync, createHash, randomBytes, the fs names, createServer, homedir, release, tmpdir). Each becomes a destructuring of a hoisted default import with a private
+      // name, so no name leaks into the bridge's scope. A default import (codeBox's `path`) is dropped: bridge.mjs already has `path`. Each file has its own alias prefix.
+      const prefix = srcName === "codexWeb" ? "__cw_" : srcName === "codeBox" ? "__cb_" : "__rw_";
+      const alias = prefix + from.replace(/^node:/, "").replace(/\W/g, "_");
       hoisted.add(`import ${alias} from "${from}";`);
       const parts = (imported ?? "").split(",").map((x) => x.trim()).filter(Boolean).map((x) => x.replace(/^(\S+)\s+as\s+(\S+)$/, "$1: $2"));
       return parts.length ? `const { ${parts.join(", ")} } = ${alias};\n` : "";
@@ -147,10 +149,22 @@ function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_G
   js = js.replace(/^export (?=(?:async |const |let |var |function|class |enum ))/gm, "");
   const left = /^(import|export) /m.exec(js);
   if (left) throw new Error(`setting grants inline: ${srcName}.ts still has "${left[1]} " at the start of a line after stripping`);
-  const list = names.join(", ");
-  const block = `${[...hoisted].map((h) => h + "\n").join("")}const { ${list} } = (() => { ${marker}\n${js}\nreturn { ${list} };\n})();`;
+  // `realPath as boxRealPath` destructures as `{ realPath: boxRealPath }` and the block returns `{ realPath }`. A plain name is both.
+  const outer = [];
+  const inner = [];
+  for (const raw of names) {
+    const name = raw.trim();
+    if (!name) continue;
+    const alias = /^(\S+)\s+as\s+(\S+)$/.exec(name);
+    if (alias) { outer.push(`${alias[1]}: ${alias[2]}`); inner.push(alias[1]); }
+    else { outer.push(name); inner.push(name); }
+  }
+  const outList = outer.join(", ");
+  const inList = inner.join(", ");
+  const block = `${[...hoisted].map((h) => h + "\n").join("")}const { ${outList} } = (() => { ${marker}\n${js}\nreturn { ${inList} };\n})();`;
   try {
-    new Function("fs", "path", "crypto", block.slice(block.indexOf("=> {") + 4, block.lastIndexOf("\nreturn {")) + `\nreturn { ${list} };`);
+    new Function("fs", "path", "crypto", block.slice(block.indexOf("=> {") + 4, block.lastIndexOf("\nreturn {")) + `\nreturn { ${inList} };`);
+    new Function(`const { ${outList} } = {};`);
   } catch (e) {
     throw new Error(`setting grants inline: the inlined block does not parse or a name is missing: ${e instanceof Error ? e.message : e}`);
   }
@@ -285,6 +299,18 @@ export function buildAll() {
       if (!gem || js.split('from "./grokEngine.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./grokEngine.js"`);
       const geNames = gem[1].split(",").map((x) => x.trim()).filter(Boolean);
       js = js.replace(geRe, () => settingGrantsBlock(geNames, "grokEngine", signMarker("grokEngine"), []) + "\n");
+      // codeBox.ts: the locked box. Named node imports are hoisted under __cb_ so they do not collide with bridge.ts (spawn, in particular).
+      const cbRe = /^import \{([^}]*)\} from "\.\/codeBox\.js";[ \t]*\n/m;
+      const cbm = cbRe.exec(js);
+      if (!cbm || js.split('from "./codeBox.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./codeBox.js"`);
+      const cbNames = cbm[1].split(",").map((x) => x.trim()).filter(Boolean);
+      js = js.replace(cbRe, () => settingGrantsBlock(cbNames, "codeBox", signMarker("codeBox"), []) + "\n");
+      // grokCode.ts: pure helpers, no imports. Stripping exports is enough.
+      const gcRe = /^import \{([^}]*)\} from "\.\/grokCode\.js";[ \t]*\n/m;
+      const gcm = gcRe.exec(js);
+      if (!gcm || js.split('from "./grokCode.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./grokCode.js"`);
+      const gcNames = gcm[1].split(",").map((x) => x.trim()).filter(Boolean);
+      js = js.replace(gcRe, () => settingGrantsBlock(gcNames, "grokCode", signMarker("grokCode"), []) + "\n");
     }
     if (t.from === "src/bridge.ts") {
       // The winPush line is optional: until the bridge calls the module (PR4) the transpile leaves no import of it, and nothing is inlined.

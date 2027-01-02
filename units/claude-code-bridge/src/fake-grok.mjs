@@ -103,6 +103,12 @@ const MCP_SERVER_DATA = "data did not match any variant of untagged enum McpServ
 function modelRows() {
   const raw = process.env.FAKE_GROK_MODELS;
   if (raw) return raw.split(",").map((s) => s.trim()).filter(Boolean).map((id) => [id, id]);
+  if (process.env.FAKE_GROK_PROFILE === "five") {
+    return [
+      ["grok-5-beta", "Grok 5 Beta"],
+      ["grok-4.7", "Grok 4.7"],
+    ];
+  }
   return [
     ["grok-5-beta", "Grok 5 Beta"],
     ["grok-5", "Grok 5"],
@@ -133,11 +139,12 @@ function availableModels() {
   for (const [id, name] of modelRows()) {
     if (!/^[a-z0-9][a-z0-9.-]{0,62}$/.test(id)) continue;
     const over = effortOverride(id);
-    const meta = { totalContextTokens: 256000 };
+    const five = process.env.FAKE_GROK_PROFILE === "five" && id === "grok-5-beta";
+    const meta = { totalContextTokens: five ? 576000 : 256000 };
     if (over === "none") {
       meta.supportsReasoningEffort = false;
     } else {
-      const ids = over ? over.split("|").map((s) => s.trim()).filter(Boolean) : SHARED_EFFORTS;
+      const ids = over ? over.split("|").map((s) => s.trim()).filter(Boolean) : (five ? ["low", "medium", "high", "xhigh", "max"] : SHARED_EFFORTS);
       meta.supportsReasoningEffort = true;
       meta.reasoningEfforts = ids.map((effort) => ({ id: effort, value: effort }));
     }
@@ -268,7 +275,8 @@ function resultText(body) {
   try {
     const msg = JSON.parse(body);
     const part = msg && msg.result && Array.isArray(msg.result.content) ? msg.result.content[0] : null;
-    return part && typeof part.text === "string" ? part.text : "";
+    if (part && typeof part.text === "string") return part.text;
+    return msg && msg.error && typeof msg.error.message === "string" ? msg.error.message : "";
   } catch {
     return "";
   }
@@ -287,6 +295,59 @@ async function postGilb(method, params) {
   return { status: res.status, text };
 }
 
+async function callCodeTools() {
+  if (!gilbUrl) {
+    log({ event: "gilb-call", name: null, status: 0, text: "" });
+    return "";
+  }
+  let calls = [];
+  try {
+    const nextRaw = process.env.FAKE_GROK_CODE_CALLS_NEXT;
+    const parsed = JSON.parse(nextRaw && lastPrompt.includes("QUEUE-TURN") ? nextRaw : (process.env.FAKE_GROK_CODE_CALLS || "[]"));
+    calls = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    calls = [];
+  }
+  try {
+    await postGilb("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-grok", version: "0" } });
+    const listed = await postGilb("tools/list", {});
+    let names = [];
+    let write = null;
+    try {
+      const msg = JSON.parse(listed.text);
+      const tools = msg && msg.result && Array.isArray(msg.result.tools) ? msg.result.tools : [];
+      names = tools.map((t) => (t && typeof t.name === "string" ? t.name : "")).filter(Boolean);
+      const found = tools.find((t) => t && t.name === "code_write");
+      write = found && typeof found.description === "string" ? found.description.slice(0, 80) : null;
+    } catch {
+      names = [];
+    }
+    log({ event: "tools-list", names, write });
+    let last = "";
+    for (let i = 0; i < calls.length; i++) {
+      const c = calls[i] && typeof calls[i] === "object" ? calls[i] : {};
+      const name = typeof c.name === "string" ? c.name : "";
+      const hasArgs = Object.prototype.hasOwnProperty.call(c, "arguments");
+      const args = hasArgs ? c.arguments : undefined;
+      const raw = args !== null && typeof args === "object" && !Array.isArray(args)
+        ? { tool_name: `gilb__${name}`, ...args }
+        : { tool_name: `gilb__${name}` };
+      log({ event: "code-call-start", name });
+      toolCall(`tc-code-${i}`, "use_tool", raw, "use_tool");
+      const params = hasArgs ? { name, arguments: args } : { name };
+      const res = await postGilb("tools/call", params);
+      const text = resultText(res.text).slice(0, 120);
+      log({ event: "gilb-call", name, status: res.status, text });
+      toolUpdate(`tc-code-${i}`, { status: "completed" });
+      last = text;
+    }
+    return last;
+  } catch {
+    log({ event: "gilb-call", name: null, status: 0, text: "" });
+    return "";
+  }
+}
+
 async function callGilb() {
   if (!gilbUrl) {
     log({ event: "gilb-call", name: null, status: 0 });
@@ -296,7 +357,7 @@ async function callGilb() {
     await postGilb("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-grok", version: "0" } });
     await postGilb("tools/list", {});
     if (lastPrompt.includes("PARENT")) {
-      const n = lastPrompt.includes("FOUR") ? 4 : 1;
+      const n = lastPrompt.includes("FOUR") ? 4 : lastPrompt.includes("TWO") ? 2 : 1;
       const calls = await Promise.all(Array.from({ length: n }, () => postGilb("tools/call", { name: "run_named_role", arguments: { role: "Echo", task: "hop" } })));
       for (const c of calls) log({ event: "gilb-call", name: "run_named_role", status: c.status });
       return calls.map((c) => resultText(c.text)).join("\n");
@@ -317,6 +378,10 @@ async function play(id) {
   if (script === "silent") return;
   if (script === "bigline") {
     process.stdout.write(Buffer.alloc(16 * 1024 * 1024 + 1, 0x61));
+    return;
+  }
+  if (script === "missing-model-prompt") {
+    respondError(id, -32603, "Internal error", "model not found");
     return;
   }
   if (script === "http403") {
@@ -471,6 +536,12 @@ async function play(id) {
     finish(id, "end_turn");
     return;
   }
+  if (script === "code" || lastPrompt.includes("CODE-HOP")) {
+    const text = await callCodeTools();
+    chunk("agent_message_chunk", text || "CODE-DONE");
+    finish(id, "end_turn");
+    return;
+  }
   if (lastPrompt.includes("HOP-TURN")) {
     chunk("agent_message_chunk", "HOP-ANSWER");
     finish(id, "end_turn");
@@ -515,6 +586,22 @@ async function play(id) {
     finish(id, "end_turn");
     return;
   }
+  if (script === "unknown-stop") {
+    chunk("agent_message_chunk", "HI");
+    finish(id, "hook_blocked");
+    return;
+  }
+  if (script === "slash") {
+    const verbatim = process.env.FAKE_GROK_VERBATIM === "1";
+    const words = lastPrompt.trim();
+    if (!verbatim && words.startsWith("/")) {
+      finish(id, "end_turn", { totalTokens: 1, modelId: currentModel, usage: {} });
+      return;
+    }
+    chunk("agent_message_chunk", `RECEIVED ${words}`);
+    finish(id, "end_turn");
+    return;
+  }
   chunk("agent_message_chunk", "OK.");
   finish(id, "end_turn");
 }
@@ -533,7 +620,7 @@ async function handle(msg) {
     });
     return;
   }
-  if (msg.method === "session/resume" && script === "unknown-resume") {
+  if (msg.method === "session/resume" && (script === "unknown-resume" || process.env.FAKE_GROK_RESUME_FAIL === "1")) {
     respondError(id, -32603, "Path not found.", { detail: "No such file or directory (os error 2)", code: "FS_NOT_FOUND" });
     return;
   }
@@ -553,6 +640,11 @@ async function handle(msg) {
   if (msg.method === "session/set_config_option") {
     if (script === "reject-model") {
       respondError(id, -32602, "Invalid params");
+      return;
+    }
+    // grok 1.0.122, measured 2027-01-02: set_config_option grok-9.9.
+    if (script === "missing-model" && params.configId === "model") {
+      respondError(id, -32602, "Invalid params", "unknown model id");
       return;
     }
     if (script !== "bad-model") {
@@ -603,6 +695,7 @@ async function onLine(line) {
       if (http && typeof http.url === "string") {
         gilbUrl = http.url;
         gilbHeaders = Array.isArray(http.headers) ? http.headers.filter((h) => h && typeof h.name === "string" && typeof h.value === "string") : [];
+        if (process.env.FAKE_GROK_URL_FILE) fs.appendFileSync(process.env.FAKE_GROK_URL_FILE, `${gilbUrl}\n`);
       }
       rec.serverCount = servers.length;
       rec.headers = !http ? "none" : Array.isArray(http.headers) ? "array" : "absent";
@@ -617,6 +710,15 @@ async function onLine(line) {
         rec.overrideHasChat = over.includes("Use only the gilb tools");
         rec.overrideHasList = over.includes("The gilb tools in this chat");
         rec.overrideHasNamed = over.includes("gilb__run_named_role");
+        rec.overrideHasCode = over.includes("gilb__code_run");
+        rec.overrideHasOutside = over.includes("Nothing outside the folder can be written");
+        rec.overrideHasBox = over.includes("you stay inside the folder's box");
+        rec.overrideHasGit = over.includes("Do not run git commands that change the repository");
+        rec.overrideHasApp = over.includes("Make each new app in its own subfolder");
+        rec.overrideHasView = over.includes("view_image");
+        rec.overrideHasPlaywright = over.includes("Playwright");
+        rec.overrideHasNpm = over.includes("npm.cmd");
+        if (process.env.FAKE_GROK_KEEP_OVERRIDE === "1") rec.override = over;
       }
     }
     log(rec);
@@ -644,6 +746,10 @@ if (mode === "agent") await runAgent();
 
 async function runAgent() {
   if (process.env.FAKE_GROK_SCRIPT === "die") process.exit(1);
+  if (process.env.FAKE_GROK_SCRIPT === "die-why") {
+    process.stderr.write("bad CPU type in executable: /tmp/grok-not-real\n");
+    process.exit(1);
+  }
   if (process.env.FAKE_GROK_CHILD === "1") {
     const child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
     log({ event: "child", pid: child.pid });
