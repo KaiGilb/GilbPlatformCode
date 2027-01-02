@@ -930,7 +930,7 @@ describe("hello engines", () => {
     await startBridge();
     const unpaired = await (await fetch(`${base}/v1/hello`)).json();
     expect(unpaired).not.toHaveProperty("engines");
-    expect(unpaired.build).toBe("0.10.10");
+    expect(unpaired.build).toBe("0.11.0");
     const codex = await waitCodex();
     expect(codex).toMatchObject({
       id: "codex", name: "Codex", installed: true, version: "0.174.0", supported: true, account: "chatgpt", ready: true,
@@ -2490,7 +2490,7 @@ describe("L-1 a process list that cannot be read never stops the Codex stop or t
       const net = await import("node:net");
       const port = await new Promise((r) => { const sv = net.createServer(); sv.listen(0, "127.0.0.1", () => { const p = sv.address().port; sv.close(() => r(p)); }); });
       const profile = '(version 1)(allow default)(deny process-exec (literal "/bin/ps"))';
-      const bridgeArgs = [process.execPath, BUILT, "--port", String(port), "--claude", FAKE_CLAUDE, "--codex", FAKE_CODEX, "--state-dir", state, "--allow-origin", APP];
+      const bridgeArgs = [process.execPath, BUILT, "--port", String(port), "--claude", FAKE_CLAUDE, "--codex", FAKE_CODEX, "--grok", "/no/such", "--state-dir", state, "--allow-origin", APP];
       const child = spawn(sandboxed ? "/usr/bin/sandbox-exec" : bridgeArgs[0], sandboxed ? ["-p", profile, ...bridgeArgs] : bridgeArgs.slice(1), {
         stdio: ["ignore", "pipe", "pipe"],
         env: { ...process.env, HOME: state, CODEX_HOME: path.join(state, "codex-home") },
@@ -3133,7 +3133,7 @@ describe("Codex code turns (step 3c)", () => {
       const state = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diag-banner-"));
       fs.mkdirSync(path.join(state, "codex-home"), { recursive: true });
       const port = await new Promise((r) => { const sv = net.createServer(); sv.listen(0, "127.0.0.1", () => { const p = sv.address().port; sv.close(() => r(p)); }); });
-      const child = spawn(process.execPath, [BUILT, "--port", String(port), "--claude", FAKE_CLAUDE, "--codex", FAKE_CODEX, "--state-dir", state, "--allow-origin", APP, ...flags], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, HOME: state, CODEX_HOME: path.join(state, "codex-home") } });
+      const child = spawn(process.execPath, [BUILT, "--port", String(port), "--claude", FAKE_CLAUDE, "--codex", FAKE_CODEX, "--grok", "/no/such", "--state-dir", state, "--allow-origin", APP, ...flags], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, HOME: state, CODEX_HOME: path.join(state, "codex-home") } });
       let out = "";
       let exited = false;
       child.stdout.on("data", (d) => { out += d; });

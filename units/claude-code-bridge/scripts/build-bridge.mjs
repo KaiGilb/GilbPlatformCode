@@ -77,7 +77,7 @@ function timeLineBlock() {
 export const SETTING_GRANTS_MARKER = "/* inlined from src/settingGrants.ts by build-bridge.mjs; do not edit */";
 const SETTING_GRANTS_IMPORT = /^import \{([^}]*)\} from "\.\/settingGrants\.js";[ \t]*\n/m;
 // zlib joined the list for signCommit.ts (it unpacks the vendored tarball in memory with gunzipSync); bridge.ts imports it, so it is in scope in the built file.
-const SETTING_GRANTS_KEEP = new Set(["node:fs", "node:path", "node:crypto", "node:zlib", "node:http", "node:child_process", "node:dns", "node:https", "node:net", "node:os"]); // http and child_process: renderPdf.ts (0.5.2); bridge.ts has both in scope. dns, https, net (and zlib, crypto): researchWeb.ts, whose named imports are rewritten to destructuring of hoisted default imports (see settingGrantsBlock); its type-only imports are dropped by the transpile
+const SETTING_GRANTS_KEEP = new Set(["node:fs", "node:path", "node:crypto", "node:zlib", "node:http", "node:child_process", "node:dns", "node:https", "node:net", "node:os", "node:string_decoder"]); // http and child_process: renderPdf.ts (0.5.2); bridge.ts has both in scope. dns, https, net (and zlib, crypto): researchWeb.ts, whose named imports are rewritten to destructuring of hoisted default imports (see settingGrantsBlock); its type-only imports are dropped by the transpile. os and string_decoder: grokEngine.ts; bridge.ts has both in scope.
 
 /**
  * src/approvedActions.ts is inlined the same way, right after settingGrants (it uses plainFileCheck, which is then already in the built file's scope, so its
@@ -133,7 +133,7 @@ function settingGrantsBlock(names, srcName = "settingGrants", marker = SETTING_G
       if (missing.length > 0) throw new Error(`inline: ${srcName}.ts uses ${missing.join(", ")} from ${scopeFrom}, which is not in scope in the built file`);
       return "";
     }
-    if (!SETTING_GRANTS_KEEP.has(from)) throw new Error(`setting grants inline: ${srcName}.ts imports "${from}", which the build cannot inline (only fs, path, crypto, zlib, http, child_process, dns, https, net)`);
+    if (!SETTING_GRANTS_KEEP.has(from)) throw new Error(`setting grants inline: ${srcName}.ts imports "${from}", which the build cannot inline (only fs, path, crypto, zlib, http, child_process, dns, https, net, os, string_decoder)`);
     if (srcName === "researchWeb" || srcName === "codexWeb") {
       // researchWeb.ts and codexWeb.ts use named imports (createHash, request as httpRequest, appendFileSync, ...) that bridge.ts does not have in scope. Each becomes a destructuring of a
       // hoisted default import with a private name, so no name leaks into the bridge's scope and the copied connector code stays byte-identical. Each file has its own alias prefix.
@@ -279,6 +279,12 @@ export function buildAll() {
       if (!cwm || js.split('from "./codexWeb.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./codexWeb.js"`);
       const cwNames = cwm[1].split(",").map((x) => x.trim()).filter(Boolean);
       js = js.replace(cwRe, () => settingGrantsBlock(cwNames, "codexWeb", signMarker("codexWeb"), []) + "\n");
+      // grokEngine.ts: one Grok chat turn. One import line in bridge.ts. fs, path, crypto, os, child_process and string_decoder are already in scope.
+      const geRe = /^import \{([^}]*)\} from "\.\/grokEngine\.js";[ \t]*\n/m;
+      const gem = geRe.exec(js);
+      if (!gem || js.split('from "./grokEngine.js"').length !== 2) throw new Error(`${t.from}: expected one import { ... } from "./grokEngine.js"`);
+      const geNames = gem[1].split(",").map((x) => x.trim()).filter(Boolean);
+      js = js.replace(geRe, () => settingGrantsBlock(geNames, "grokEngine", signMarker("grokEngine"), []) + "\n");
     }
     if (t.from === "src/bridge.ts") {
       // The winPush line is optional: until the bridge calls the module (PR4) the transpile leaves no import of it, and nothing is inlined.

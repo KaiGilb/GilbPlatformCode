@@ -12,9 +12,9 @@
 // What it is, and what it is NOT (decided, see README.md):
 //   * It runs the person's own official `claude` CLI as a child process (headless, stream-json). It never reads,
 //     copies, forwards or shows a Claude login token, and it holds no Anthropic API key.
-//   * Billing is the person's subscription, always: Claude Code, or Codex on a ChatGPT sign-in. The bridge starts when
-//     at least one of those is ready. API-key variables are removed from every child's environment, and a turn is
-//     stopped if the engine reports an API key.
+//   * Billing is the person's subscription, always: Claude Code, Codex on a ChatGPT sign-in, or Grok on a Grok
+//     subscription. The bridge starts when at least one of those is ready. API-key variables are removed from every
+//     child's environment, and a turn is stopped if the engine reports an API key.
 //   * It listens on 127.0.0.1 only, answers only the origins on its allow-list (the ones the
 //     host app built into this file; others only by an explicit --allow-origin), and needs a pairing secret that is first
 //     handed over by a short code printed in this terminal.
@@ -22,8 +22,9 @@
 //     is relayed to the app's page (which holds the person's DPoP key) and run on GilbPlatform from there, so no
 //     GilbPlatform token ever reaches this process.
 //   * Claude Code's built-in tools (shell, files, web) are switched off for these turns.
-//   * A turn may name engine "codex". That turn talks to the person's own Codex (`codex app-server`) instead of Claude
-//     Code, on their ChatGPT sign-in only, with only this chat's tools. A turn that names no engine is Claude Code.
+//   * A turn may name engine "codex" or engine "grok". Codex talks to the person's own Codex (`codex app-server`) on
+//     their ChatGPT sign-in. Grok talks to the person's own Grok (`grok agent`) on their Grok subscription, and answers
+//     in chat only. A turn that names no engine is Claude Code.
 //   * A hand-off to another agent (run_named_role, ask_agent_concept) runs as a NESTED turn of the same kind: the page
 //     opens it with `parentTurnId` (and `parentCallId` when it knows which call asked); it gets its own `claude -p` and
 //     its own MCP tool set, the same environment stripping, the same subscription check. One level only (a hand-off
@@ -68,6 +69,7 @@ import { APPLE_RUN_GRANT, APPLE_RUN_TOOL, appleRunDescription, appleRunSchema, r
 import { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX } from "./researchWeb.js";
 import type { OpenPageDeps, ResearchBrief } from "./researchWeb.js";
 import { CODEX_WEB_SERVER, CODEX_DISABLE_FEATURES, CODEX_WEB_VERSION_PREFIX, codexWebExecArgs, codexWebHookCommand, codexWebHookDecision, codexWebHookMain, codexWebReader, codexWebVersionOk, codexWebFeaturesOk, codexWebArgsFrom, codexExecArgs, codexOwnSetupFiles, codexResearchOwnSetupRefusal, codexStoredAuthMode, codexStoredApiKey, parseCodexFeatureNames, readHookLog, tomlString, tomlStringArray } from "./codexWeb.js";
+import { probeGrok, runGrokTurn, cancelGrokTurn, prepareGrokHome, chooseGrokModel, grokModelAllowed, GROK_NOT_INSTALLED, GROK_NO_MODEL_MSG, GROK_WINDOWS_MSG, GROK_NO_ANSWER_MSG, GROK_MODEL_MSG, GROK_TOO_OLD, GROK_APIKEY_MSG, GROK_NONE_MSG, GROK_UNREADABLE_MSG, GROK_IDLE_MS, GROK_TURN_MAX_MS } from "./grokEngine.js";
 import type { HookLogRecord, HopProgress } from "./codexWeb.js";
 import { createNonceCache, relayWindowCheck, relayProof, releaseFor } from "./releaseAuthority.js";
 import type { ReleasePairing, ReleaseReq, ReleaseResult, ReleaseWho } from "./releaseAuthority.js";
@@ -141,6 +143,8 @@ export interface KeepAwakeChild {
 /** A row of the pairings file, before it is checked. */
 type PairingRow = { hash?: unknown; origin?: unknown; authOrigin?: unknown; principalHash?: unknown; issued?: unknown; lastUsed?: unknown; kind?: unknown; relayKey?: unknown; attestedOrigin?: unknown } | null;
 /** One chat turn (a hand-off is a nested turn). */
+/** Which program runs a turn. A hand-off keeps its parent's. A request that names none is Claude Code. */
+export type BridgeEngineId = "claude" | "codex" | "grok";
 interface Turn {
   id: string;
   /** Pictures of this turn (sent to the child on stdin, never logged); empty for most turns and every hand-off. */
@@ -212,7 +216,7 @@ interface Turn {
   /** A research web turn (a nested turn started with `web: 1` for an approved ask_agent_research call). Memory only: nothing of it is written to disk. */
   web?: WebRun;
   /** Which program runs this turn. A hand-off keeps its parent's. A request that names none is Claude Code. */
-  engine: "claude" | "codex";
+  engine: BridgeEngineId;
   /** `--diag` only: the counts the turn-end line reports. Set when the turn-start line was written. Tool names only, never an argument or a result. */
   diag?: { calls: number; handoffs: number; seq: string[]; startedAt: number; instr: string; outLen: number; dumpFile?: string; reads?: string[] } | undefined;
   /** Codex chat turn with helpers only: the start_helper runs now (the cap counts these), the Codex child of each, and the MCP token the helpers' own gilb server uses (no start_helper in its list). */
@@ -552,7 +556,7 @@ export function codexReplyStats(usage: TurnUsage | undefined): ReplyStats | unde
   }
   return any ? { models: [m] } : undefined;
 }
-interface RunClaudeOut { result?: ClaudeEvent; error?: string; sessionId: string; model: string; apiKeyRefused?: boolean; bridgeRefused?: true; lastStep?: StepUsage | undefined; /** Codex only: token use already checked. Absent: the message carries no usage. */ codexUsage?: TurnUsage; /** Codex only: `thread/resume` itself was refused, so the one retry may start a new thread. */ resumeFailed?: true }
+interface RunClaudeOut { result?: ClaudeEvent; error?: string; sessionId: string; model: string; apiKeyRefused?: boolean; bridgeRefused?: true; lastStep?: StepUsage | undefined; /** Codex only: token use already checked. Absent: the message carries no usage. */ codexUsage?: TurnUsage; /** Grok only: token use already checked. Absent when Grok gave no context window. */ grokUsage?: TurnUsage; /** Codex or Grok: the resume itself was refused, so the one retry may start a new session. */ resumeFailed?: true }
 interface ClaudeMode { sessionId: string; resume: boolean }
 /** The JSON `claude auth status` prints. */
 interface AuthStatus { loggedIn?: unknown; authMethod?: unknown; subscriptionType?: unknown; email?: string }
@@ -577,6 +581,18 @@ export interface ServiceDeps {
   checkCodex?: typeof checkCodexReady | undefined;
   /** Resolves Codex to an absolute path for `--install`. Tests inject this so the real PATH is not searched. */
   resolveCodex?: ((name: string, env: NodeJS.ProcessEnv, home: string, platform: string) => string | null) | undefined;
+  /**
+   * The Grok readiness check. When `check` is injected and this is not, Grok counts as not installed:
+   * it is neither looked up nor started. The real command line sets neither, so the real check runs.
+   */
+  checkGrok?: typeof checkGrokReady | undefined;
+  /** Resolves Grok to an absolute path for `--install`. Tests inject this so the real PATH is not searched. */
+  resolveGrok?: ((name: string, env: NodeJS.ProcessEnv, home: string, platform: string) => string | null) | undefined;
+  /**
+   * How long `--install` waits for Grok when Claude or Codex is already ready. Default 20 s.
+   * Tests pass a short wait. The real command line leaves it unset.
+   */
+  grokInstallCapMs?: number | undefined;
   sleep?: ((ms: number) => Promise<unknown>) | undefined;
   // Linux Always On only (systemd user unit; the tests inject both, the CLI uses the real ones).
   /** Runs `systemctl --user <args>`. The real one never uses sudo and never touches the system manager. */
@@ -613,7 +629,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.10.10";
+export const BRIDGE_BUILD = "0.11.0";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1561,6 +1577,8 @@ export interface PlatformOpts {
   platform?: string | undefined;
   /** Extra exact names the Codex child keeps, on top of {@link CODEX_ENV_KEEP}. For code that embeds the bridge; the tests' stand-in reads its controls from them. */
   codexKeepEnv?: readonly string[] | undefined;
+  /** Extra exact names the Grok child keeps. A name that could carry a key is refused by the engine. The tests' stand-in reads its controls from them. */
+  grokKeepEnv?: readonly string[] | undefined;
   /** How long a process group gets to end after SIGTERM before SIGKILL (default 2000 ms). */
   graceMs?: number | undefined;
   /** Where "~" is (os.homedir(): USERPROFILE on Windows). */
@@ -10152,6 +10170,21 @@ export const CODEX_HOP_STANDARDS_SENTENCE = `Before you write or change code, lo
 export const CODEX_MAIN_HANDOFF_SENTENCE = "Follow your own agent's steps in their order, and open each standard a step hands off to before you act on it. When the step you are on names another agent for its work, or the person asks for one piece of work that one agent owns, hand it off at once, without reading that agent's standards yourself. A request for a new website, app or other result is a new project, not a piece of work for the coder: your own steps for a new project come first. When the hand-off returns, give its answer to the person whole, as your Relay rule says: do not shorten or summarise it, leave out any option it added for a free answer, and ask its questions in the question form your standards give (Question <n>: <topic>, then the numbered options as the standard words them). Add at most one line of your own, only if the person needs it, and put it before the answer. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.";
 /** E7: the last sentence of a Codex NESTED hand-off turn only (a turn with a parent, started by run_named_role or ask_agent_concept; not a main turn, the coder helper or the web hop): fill in every field, mark estimates, ask about them. */
 export const CODEX_AGENT_DEPTH_SENTENCE = "Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line, keeping its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, as your standards allow.";
+/** After the Codex chat sentences. How a Grok turn reaches a gilb tool. */
+export const GROK_TOOL_SENTENCE = "You reach every gilb tool through use_tool: its name is gilb__ and then the tool's name, for example gilb__read_record. When you do not know a tool's arguments, look it up once with search_tool. Ask for several lookups in one step when you can.";
+/** The names of this chat's gilb tools, after {@link GROK_TOOL_SENTENCE}. Empty when the turn has none. Past 80, the first 80 and a pointer to search_tool. */
+export function grokToolListSentence(names: readonly string[]): string {
+  if (names.length === 0) return "";
+  const shown = names.slice(0, 80).map((name) => `gilb__${name}`);
+  const more = names.length > 80 ? ", and more: use search_tool" : "";
+  return `\nThe gilb tools in this chat: ${shown.join(", ")}${more}`;
+}
+/** HTTP 400 when a Grok turn asks for code, a coding hand-off, or any helper. */
+export const GROK_CHAT_ONLY = "Grok answers in chat only for now. For code in your folder, use Claude Code or Codex.";
+/** Hello and a turn, when the private folder cannot be made. */
+export const GROK_HOME_MSG = "The bridge could not prepare Grok's private folder.";
+/** Efforts a Grok turn may name. `ultra` is outside this list. */
+export const GROK_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 /** Efforts a Codex turn may name. Claude's list is separate and does not include `ultra`. */
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
 const CODEX_MODEL_RE = /^[a-z0-9][a-z0-9.-]{0,62}$/;
@@ -10947,6 +10980,24 @@ function codexBlockedItem(params: Record<string, unknown>, allowCode = false): s
   return null;
 }
 
+/**
+ * Token use for a Grok message. The context window is the model's own figure. Counts are copied as Grok sent them.
+ * A missing window, or a model name the page cannot show, leaves the whole object out. Nothing is invented.
+ */
+function grokTurnUsage(usage: { inputTokens?: number; outputTokens?: number; cachedReadTokens?: number } | undefined, model: string, contextTokens: number | undefined): TurnUsage | undefined {
+  if (typeof contextTokens !== "number" || !Number.isInteger(contextTokens) || contextTokens < 0 || contextTokens > USAGE_MAX) return undefined;
+  if (!REPLY_MODEL_ID.test(model)) return undefined;
+  const out: TurnUsage = { model, contextWindow: contextTokens };
+  if (!usage) return out;
+  const input = usageCount(usage.inputTokens);
+  const output = usageCount(usage.outputTokens);
+  const cache = usageCount(usage.cachedReadTokens);
+  if (input !== undefined) out.inputTokens = input;
+  if (output !== undefined) out.outputTokens = output;
+  if (cache !== undefined) out.cacheReadInputTokens = cache;
+  return out;
+}
+
 /** Token use for the page. Cached input is not counted twice: the page adds the three input counts. */
 function codexTurnUsage(raw: unknown, model: string): TurnUsage | undefined {
   const last = asRecord(asRecord(raw)?.last);
@@ -10994,6 +11045,11 @@ export function codexNoPaths(text: string): string {
 function rpcMessage(error: unknown): string {
   const message = asRecord(error)?.message;
   return typeof message === "string" && message.trim() ? codexNoPaths(message.slice(0, 300)) : "the request failed";
+}
+
+/** The page's system text, the Codex chat sentences, then Grok's own sentence about gilb tools, then this chat's tool names. */
+function grokSystemText(system: string, mainTurn: boolean, handOffTurn: boolean, toolNames: readonly string[] = []): string {
+  return `${codexDeveloperInstructions(system, {}, false, mainTurn, handOffTurn)}\n\n${GROK_TOOL_SENTENCE}${grokToolListSentence(toolNames)}`;
 }
 
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
@@ -11344,6 +11400,9 @@ export function resolveCodexLaunch(bin: string, env: NodeJS.ProcessEnv = process
 /** Marks a Codex chat or probe child. Off Windows it leads its own process group, so stopping it signals the whole group. */
 const CODEX_CHILD = Symbol("codexChild");
 const codexStopJobs = new WeakMap<ChildProcess, Promise<void>>();
+/** Marks a Grok chat or probe child. Stop asks the turn to send session/cancel and does not signal the process from here. */
+const GROK_CHILD = Symbol("grokChild");
+const grokHolds = new WeakMap<ChildProcess, { current: { cancel(): void; sessionId: string | null; pid: number | null } | null }>();
 
 function childGone(child: ChildProcess): boolean {
   return child.exitCode !== null || child.signalCode !== null;
@@ -12142,6 +12201,55 @@ export function checkCodexReady(codexBin: string, env: NodeJS.ProcessEnv = proce
     if (reason || !facts.version) return { ok: false, installed: true, reason: reason === CODEX_UNCONFIRMED_HELLO ? CODEX_UNCONFIRMED_START : reason ?? "Could not start Codex: timed out" };
     return { ok: true, info: { version: facts.version, plan: facts.plan } };
   });
+}
+
+/** PATH with `~/.grok/bin` first. A short service PATH still finds Grok. The rest of the search is the Codex lookup, unchanged. */
+function grokLookupEnv(env: NodeJS.ProcessEnv, home: string, platform: string): NodeJS.ProcessEnv {
+  const win = platform === "win32";
+  const sep = win ? ";" : ":";
+  const extra = (win ? path.win32 : path).join(home, ".grok", "bin");
+  const key = win ? (Object.keys(env).find((k) => k.toLowerCase() === "path") ?? "Path") : "PATH";
+  const cur = env[key] ?? "";
+  return { ...env, [key]: cur ? `${extra}${sep}${cur}` : extra };
+}
+
+/**
+ * Whether Grok can run a chat turn: installed, new enough, a subscription, and at least one allowed model.
+ * Windows is reported and never started. The probe removes its own session folder.
+ */
+export function checkGrokReady(grokBin: string, env: NodeJS.ProcessEnv = process.env, platformOpts: PlatformOpts = {}, anyModel = false, stateDir?: string): Promise<{ ok: true; info: { version: string } } | { ok: false; installed: boolean; reason: string }> {
+  const platform = platformOpts.platform ?? process.platform;
+  const home = platformOpts.home ?? os.homedir();
+  const launch = resolveCodexLaunch(grokBin, grokLookupEnv(env, home, platform), { ...platformOpts, home });
+  if (platform === "win32") {
+    if (!launch.ok && launch.reason === CODEX_NOT_INSTALLED) return Promise.resolve({ ok: false, installed: false, reason: GROK_NOT_INSTALLED });
+    return Promise.resolve({ ok: false, installed: true, reason: GROK_WINDOWS_MSG });
+  }
+  if (!launch.ok) return Promise.resolve({ ok: false, installed: launch.reason !== CODEX_NOT_INSTALLED, reason: launch.reason === CODEX_NOT_INSTALLED ? GROK_NOT_INSTALLED : launch.reason });
+  const dir = stateDir ? path.join(stateDir, "grok-home") : path.join(os.tmpdir(), `grok-home-check-${process.pid}`);
+  const made = prepareGrokHome(dir);
+  if (!made.ok) return Promise.resolve({ ok: false, installed: true, reason: GROK_HOME_MSG });
+  return probeGrok({
+    launch: launch.prefix.length > 0 ? { command: launch.command, prefix: launch.prefix } : { command: launch.command },
+    cwd: os.tmpdir(),
+    env,
+    grokHome: dir,
+    anyModel,
+    platform,
+    ...(platformOpts.grokKeepEnv ? { extraKeep: platformOpts.grokKeepEnv } : {}),
+  }).then((facts) => {
+    if (facts.failed) return { ok: false as const, installed: true, reason: facts.reason ?? GROK_UNREADABLE_MSG };
+    if (!facts.installed || !facts.supported || facts.signIn !== "subscription" || !facts.version || !facts.models || facts.models.length === 0) {
+      return { ok: false as const, installed: facts.installed, reason: facts.reason ?? GROK_UNREADABLE_MSG };
+    }
+    return { ok: true as const, info: { version: facts.version } };
+  });
+}
+
+/** True when the Grok command is on disk. Lookup only: nothing is started. On Windows a found program that cannot be started still counts as found. */
+function grokCommandFound(bin: string, env: NodeJS.ProcessEnv): boolean {
+  const launch = resolveCodexLaunch(bin, grokLookupEnv(env, os.homedir(), process.platform), {});
+  return launch.ok || launch.reason !== CODEX_NOT_INSTALLED;
 }
 
 /**
@@ -13293,21 +13401,32 @@ export function codexSelfTestUnsafe(i: { launch: { command: string; prefix: stri
 }
 
 /**
- * Whether the bridge starts, from the two engine checks. One ready engine is enough.
- * When neither is ready and Codex is not installed, the message is the Claude reason alone,
- * so a computer that has no Codex sees the same sentence as before.
+ * Whether the bridge starts, from the engine checks. One ready engine is enough.
+ * When neither Claude nor Codex is ready and Codex is not installed, and Grok is not passed, the message is the Claude reason alone,
+ * so a computer that has no Codex sees the same sentence as before. A Grok check is used only when it is passed.
  * @param claude The Claude subscription check.
  * @param codex The Codex readiness check.
+ * @param grok The Grok readiness check. Omitted: the answer is the two-engine one, byte for byte.
  * @returns Start, with one billing line per ready engine, or do not start, with the message to print.
  */
 export function decideStart(
   claude: { ok: true; info: { email?: string | undefined; subscriptionType: string } } | { ok: false; reason: string },
   codex: { ok: true; info: { version: string; plan: string | null } } | { ok: false; installed: boolean; reason: string },
+  grok?: { ok: true; info: { version: string } } | { ok: false; installed: boolean; reason: string },
 ): { start: true; claudeReady: boolean; codexReady: boolean; billingLines: string[] } | { start: false; message: string } {
-  // Spec: Chat.CodexConnect.EitherEngine — start when either engine is ready.
-  if (!claude.ok && !codex.ok) {
-    if (!codex.installed) return { start: false, message: claude.reason };
-    return { start: false, message: `Claude Code: ${claude.reason}\nCodex: ${codex.reason}` };
+  const grokOk = grok?.ok === true;
+  // Spec: Chat.CodexConnect.EitherEngine — start when either engine is ready. Grok is a third way in only when the caller passes it.
+  if (!claude.ok && !codex.ok && !grokOk) {
+    if (grok === undefined) {
+      if (!codex.installed) return { start: false, message: claude.reason };
+      return { start: false, message: `Claude Code: ${claude.reason}\nCodex: ${codex.reason}` };
+    }
+    const grokInstalled = grok.ok ? false : grok.installed;
+    if (!codex.installed && !grokInstalled) return { start: false, message: claude.reason };
+    const lines = [`Claude Code: ${claude.reason}`];
+    if (codex.installed) lines.push(`Codex: ${codex.reason}`);
+    if (!grok.ok && grok.installed) lines.push(`Grok: ${grok.reason}`);
+    return { start: false, message: lines.join("\n") };
   }
   const billingLines: string[] = [];
   if (claude.ok) {
@@ -13315,6 +13434,7 @@ export function decideStart(
     billingLines.push(`Claude subscription${who}, plan ${claude.info.subscriptionType}`);
   }
   if (codex.ok) billingLines.push(codexBillingLine(codex.info.plan));
+  if (grokOk) billingLines.push("the person's Grok subscription");
   return { start: true, claudeReady: claude.ok, codexReady: codex.ok, billingLines };
 }
 
@@ -13368,6 +13488,10 @@ export interface BridgeOptions {
   claudeBin?: string | undefined;
   /** The Codex CLI. Codex exists for this bridge only when this is a non-empty string. The command line passes `codex` when `--codex` is absent. */
   codexBin?: string | undefined;
+  /** The Grok CLI. Grok exists for this bridge only when this is a non-empty string. The command line passes `grok` when `--grok` is absent. */
+  grokBin?: string | undefined;
+  /** Tests and this computer's own runs: a model below Grok 5 is allowed. Absent: only Grok 5 and newer. */
+  grokAnyModel?: boolean | undefined;
   /** Tests only: shorten or move the self-test of a Codex version ({@link codexSelfTest}): the whole limit, how long the folder's own tool is watched, and where its private folder is made. */
   codexSelfTest?: { totalMs?: number | undefined; settleMs?: number | undefined; tmpRoot?: string | undefined } | undefined;
   /** Tests only (S-WIN2b): how long a Windows code turn waits for `windowsSandbox/readiness` (default 20 s, a step as in a turn). */
@@ -14139,7 +14263,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       })
     : null;
   /** A code turn inside a project may use the action tools; the kinds listed (and the ship kind) are decided afresh at each call. */
-  const actionTurn = (t: Turn): boolean => actionBook !== null && t.code && t.engine !== "codex" && !t.parent && t.proj !== null; // Claude code turns only: a Codex code turn lists no bridge tool beyond the chat's own
+  const actionTurn = (t: Turn): boolean => actionBook !== null && t.code && t.engine === "claude" && !t.parent && t.proj !== null; // Claude code turns only: a Codex or Grok turn lists no bridge tool beyond the chat's own
   const projectRefOf = (t: Turn): ProjectRef | null => (t.proj ? { id: t.proj.name, folderId: t.proj.id, root: t.proj.path } : null);
   /**
    * Why setting grants are off, or "": the state folder is inside the code folder (or ~/Developer), where a code turn can write, so the store could not be
@@ -14187,7 +14311,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     return why ? latchGrantsOff(why) : "";
   };
   /** Does this turn get the request tool? A top code turn inside a project, running inside the OS sandbox. */
-  const settingTurn = (t: Turn): boolean => grantBook !== null && grantsOff() === "" && t.code && t.engine !== "codex" && !t.parent && t.proj !== null && (t.computer ? sandboxedTurn(t) : !t.filesOnly && codePlatform !== "win32");
+  const settingTurn = (t: Turn): boolean => grantBook !== null && grantsOff() === "" && t.code && t.engine === "claude" && !t.parent && t.proj !== null && (t.computer ? sandboxedTurn(t) : !t.filesOnly && codePlatform !== "win32");
   /** The turn's settings with this project's grants applied (read afresh from disk, every one checked again). */
   const withGrants = <T extends Record<string, any>>(t: Turn, base: T, mode: "folder" | "computer"): T => {
     const ref = projectRefOf(t);
@@ -14466,27 +14590,29 @@ export function createBridge(opts: BridgeOptions = {}) {
    * Which turn each code child (by pid, which is also its process group) belongs to, with when it started. Kept apart from the turns table because a turn
    * leaves that table when its page hangs up while its claude may still run; the stop line must still name the turn. Goes when the child is reaped.
    */
-  const turnOfGroup = new Map<number, { id: string; startedAt: number; engine: "claude" | "codex" }>();
+  const turnOfGroup = new Map<number, { id: string; startedAt: number; engine: BridgeEngineId }>();
   /**
    * One line each time the bridge stops a code turn's processes, so "why did my background agent end" has an answer in the log:
-   * `turn-stop reason=<reap|request-close|cancel|update-restart> engine=<claude|codex> turn=<id> pid=<pgid> descendants=<n> turnAgeMs=<n>`.
+   * `turn-stop reason=<reap|request-close|cancel|update-restart> engine=<claude|codex|grok> turn=<id> pid=<pgid> descendants=<n> turnAgeMs=<n>`.
    * Only ids and counts: never a prompt, a token or a path. A stop is usually followed by the reap (claude exits), so one turn can show two lines.
+   * A Grok chat turn is not a code child, so it is not in this map and has no turn-stop line.
    */
   /** E3 switch: `base` sends a Codex agent turn's system text as baseInstructions, the default `developer` as developerInstructions (the way before E3). */
   const codexBase = opts.codexInstructions === "base";
   const diagOn = opts.diag === true;
   /** S-RUNFIX-5: the Open app sentence of a turn, or "" when its page shows no button. It names the project folder (or the code folder) by its full path, so the AI never guesses it: never write it to a log. A files-only turn has no command tool, so it is not told to build. */
-  const previewFor = (turn: Turn, dir = (turn.proj ?? workspace)?.path ?? ""): string => (turn.preview ? (turn.filesOnly && turn.engine !== "codex" ? previewFilesOnlySentence : previewSentence)(codePlatform, dir) : "");
+  const previewFor = (turn: Turn, dir = (turn.proj ?? workspace)?.path ?? ""): string => (turn.preview ? (turn.filesOnly && turn.engine === "claude" ? previewFilesOnlySentence : previewSentence)(codePlatform, dir) : "");
   /** `--diag`: the one start line of a turn. What the model is told and offered, in lengths, a head of 80 characters and tool names; never a prompt, an argument or a result. */
   const diagStart = (turn: Turn) => {
     if (!diagOn || turn.diag) return;
     const codex = turn.engine === "codex";
+    const grok = turn.engine === "grok";
     // The dump and the log get a placeholder where the text sent has the folder's full path; sysLen stays the length of what is sent.
-    const textWith = (preview: string) => codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+    const textWith = (preview: string) => grok ? grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web, turn.tools.map((t) => t.name)) : codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
     const text = textWith(previewFor(turn, "<project folder>"));
     const sentLen = textWith(previewFor(turn)).length;
-    const instr = codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
-    const asking = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
+    const instr = grok ? "grok-system" : codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
+    const asking = (turn.code && turn.engine === "claude") || (turn.engine === "claude" && planWebTurn(turn));
     let tools = "";
     try { tools = servedTools(turn, false, asking).map((t) => diagToolName(t.name)).join(","); } catch { /* the line still goes without the list */ }
     turn.diag = { calls: 0, handoffs: 0, seq: [], startedAt: now(), instr, outLen: 0 };
@@ -14535,6 +14661,11 @@ export function createBridge(opts: BridgeOptions = {}) {
   /** Stops a child (and its group). A tracked code child is looked at first, so what it started is known before the group is gone and its children are re-parented. */
   const stopChild = async (c: ChildProcess | null | undefined): Promise<void> => {
     if (c && (c as unknown as Record<symbol, true | undefined>)[CODEX_CHILD]) return stopCodexProcess(c, codexKillOpts());
+    if (c && (c as unknown as Record<symbol, true | undefined>)[GROK_CHILD]) {
+      const hold = grokHolds.get(c);
+      if (hold?.current) void cancelGrokTurn(hold.current);
+      return;
+    }
     const tr = c?.pid !== undefined ? tracks.get(c.pid) : undefined;
     if (tr && platform !== "win32" && listingLeft() > 0) await withinListingBudget(snapshotTrack(tr)); // Windows: no wait before the kill (the last periodic look is used) // a last look, but a stop never waits long for it
     return killChild(c, env, { ...opts.platformOpts, graceMs: opts.killGraceMs });
@@ -14761,7 +14892,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   }
   /** Each code child's reap (its group, then its recorded descendants) and what was recorded below it: a git save waits on these. */
   const reapsOf = new Map<number, { done: Promise<void>; desc: Map<number, string> }>();
-  function trackCodeChild(child: ChildProcess, turn: { id: string; startedAt: number; engine: "claude" | "codex" }) {
+  function trackCodeChild(child: ChildProcess, turn: { id: string; startedAt: number; engine: BridgeEngineId }) {
     const pid = child.pid;
     if (pid === undefined) return;
     liveGroups.set(pid, child);
@@ -15200,7 +15331,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     // Every code turn has the bridge's approval tool: a folder turn's WebFetch is asked in both approval settings, Windows files-only too (0.5.5).
     // The plan-web approval tool is Claude Code's permission prompt tool; a Codex turn lists only the chat's own tools, which the start check compares.
-    const askingTurn = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
+    const askingTurn = (turn.code && turn.engine === "claude") || (turn.engine === "claude" && planWebTurn(turn));
     if (method === "tools/list") {
       return ok({ tools: servedTools(turn, asHelper, askingTurn) });
     }
@@ -16921,6 +17052,175 @@ export function createBridge(opts: BridgeOptions = {}) {
   };
   /** S-WIN2d-7c: the setup sentence this account gets. The administrator check only picks the sentence now; it refuses nothing. */
   const winSetupSentence = async (m: string): Promise<string> => (m === CODEX_WIN_SETUP_MSG && codePlatform === "win32" && (await winAdmin()) === "standard" ? CODEX_WIN_STANDARD_SETUP_MSG : m);
+  // ---- engine: grok (agent stdio) ----
+  // One private home for every turn and hand-off. A library caller that does not name a binary never looks for the real `grok`.
+  interface GrokHelloModel { id: string; label: string; default: boolean; efforts: string[] }
+  interface GrokProbeCache {
+    installed: boolean;
+    version: string | null;
+    supported: boolean;
+    account: "grok" | "apiKey" | "none" | "unknown";
+    models: GrokHelloModel[];
+    reason?: string;
+    at: number;
+  }
+  let grokCache: GrokProbeCache | null = null;
+  let grokChecking = false;
+  let grokProbeChild: ChildProcess | null = null;
+  let grokProbeGen = 0;
+  let grokProbeEndedAt = Number.NEGATIVE_INFINITY;
+  let grokLaunchMemo: ClaudeLaunch | undefined;
+  const grokWanted = typeof opts.grokBin === "string" && opts.grokBin.length > 0;
+  const grokLive = new Set<ChildProcess>();
+  const grokHomeDir = path.join(opts.stateDir ? path.resolve(opts.stateDir) : workDir, "grok-home");
+  let grokHomeReady: { ok: true; profilePath: string } | { ok: false } | null = null;
+  const ensureGrokHome = (): { ok: true; profilePath: string } | { ok: false } => {
+    if (grokHomeReady) return grokHomeReady;
+    const made = prepareGrokHome(grokHomeDir);
+    grokHomeReady = made.ok ? made : { ok: false };
+    return grokHomeReady;
+  };
+  const getGrokLaunch = (): { ok: true; command: string; prefix: string[] } | { ok: false; reason: string } => {
+    if (!grokWanted) return { ok: false, reason: GROK_NOT_INSTALLED };
+    const platformNow = opts.platformOpts?.platform ?? process.platform;
+    if (platformNow !== "win32" && grokLaunchMemo?.ok && [grokLaunchMemo.command, ...grokLaunchMemo.prefix].every((f) => !path.isAbsolute(f) || fs.existsSync(f))) {
+      return { ok: true, command: grokLaunchMemo.command, prefix: grokLaunchMemo.prefix };
+    }
+    grokLaunchMemo = undefined;
+    const next = resolveCodexLaunch(opts.grokBin as string, grokLookupEnv(env, home, platformNow), { ...(opts.platformOpts ?? {}), home });
+    // Windows is reported and never started, even when the program is there.
+    if (platformNow === "win32") {
+      if (!next.ok && next.reason === CODEX_NOT_INSTALLED) return { ok: false, reason: GROK_NOT_INSTALLED };
+      return { ok: false, reason: GROK_WINDOWS_MSG };
+    }
+    if (!next.ok) return { ok: false, reason: next.reason === CODEX_NOT_INSTALLED ? GROK_NOT_INSTALLED : next.reason };
+    grokLaunchMemo = next;
+    return { ok: true, command: next.command, prefix: next.prefix };
+  };
+  const grokLaunchOf = (l: { command: string; prefix: string[] }) => (l.prefix.length > 0 ? { command: l.command, prefix: l.prefix } : { command: l.command });
+  const watchGrok = (child: ChildProcess) => {
+    grokLive.add(child);
+    child.on("exit", () => { grokLive.delete(child); });
+  };
+  /** session/cancel when the turn has a handle; otherwise SIGTERM. Then wait, then SIGKILL. A probe child has no handle. */
+  const endGrokChild = async (c: ChildProcess): Promise<void> => {
+    if (childGone(c)) return;
+    const hold = grokHolds.get(c);
+    if (hold?.current) void cancelGrokTurn(hold.current);
+    else {
+      const pid = c.pid;
+      if (pid !== undefined && platform !== "win32") { try { process.kill(-pid, "SIGTERM"); } catch { /* gone */ } }
+      try { c.kill("SIGTERM"); } catch { /* gone */ }
+    }
+    if (await waitChildGone(c, 6000)) return;
+    if (c.pid !== undefined && platform !== "win32") { try { process.kill(-c.pid, "SIGKILL"); } catch { /* gone */ } }
+    try { c.kill("SIGKILL"); } catch { /* gone */ }
+  };
+  const grokAccountOf = (signIn: string): GrokProbeCache["account"] => (signIn === "subscription" ? "grok" : signIn === "apiKey" || signIn === "none" || signIn === "unknown" ? signIn : "unknown");
+  const grokHelloModels = (models: readonly { id: string; label: string; default: boolean; efforts: string[] }[]): GrokHelloModel[] => {
+    const rows = models.filter((m) => grokModelAllowed(m.id, { anyModel: opts.grokAnyModel === true }));
+    const pick = chooseGrokModel(rows, { anyModel: opts.grokAnyModel === true });
+    return rows.map((m) => ({ id: m.id, label: m.label, default: pick !== null && m.id === pick, efforts: [...m.efforts] }));
+  };
+  const rememberGrokProbe = (s: { installed: boolean; version: string | null; supported: boolean; signIn: string; models: { id: string; label: string; default: boolean; efforts: string[] }[] | null; reason?: string; failed?: true }, gen: number) => {
+    if (gen !== grokProbeGen || bridgeClosing) return;
+    // A probe that failed says nothing about the sign-in, so it never replaces a good answer.
+    if (s.failed === true && grokCache && !grokCache.reason) {
+      log(`grok probe failed; the good result from ${Math.round((now() - grokCache.at) / 1000)} s ago is kept`);
+      return;
+    }
+    const models = s.models ? grokHelloModels(s.models) : [];
+    let reason = s.reason;
+    if (!reason && s.failed) reason = GROK_UNREADABLE_MSG;
+    if (!reason && s.installed && s.supported && grokAccountOf(s.signIn) === "grok" && models.length === 0) reason = GROK_NO_MODEL_MSG;
+    const next: GrokProbeCache = { installed: s.installed, version: s.version, supported: s.supported, account: grokAccountOf(s.signIn), models, at: now() };
+    if (reason) next.reason = reason;
+    grokCache = next;
+  };
+  async function runGrokProbeBody(gen: number): Promise<void> {
+    const stale = () => gen !== grokProbeGen || bridgeClosing;
+    try {
+      const launch = getGrokLaunch();
+      if (!launch.ok) {
+        if (!stale()) rememberGrokProbe({ installed: launch.reason !== GROK_NOT_INSTALLED, version: null, supported: false, signIn: "unknown", models: null, reason: launch.reason }, gen);
+        return;
+      }
+      const made = ensureGrokHome();
+      if (!made.ok) {
+        if (!stale()) rememberGrokProbe({ installed: true, version: null, supported: false, signIn: "unknown", models: null, reason: GROK_HOME_MSG }, gen);
+        return;
+      }
+      const facts = await probeGrok({
+        launch: grokLaunchOf(launch),
+        cwd: workDir,
+        env,
+        grokHome: grokHomeDir,
+        anyModel: opts.grokAnyModel === true,
+        ...(opts.platformOpts?.platform ? { platform: opts.platformOpts.platform } : {}),
+        ...(opts.platformOpts?.grokKeepEnv ? { extraKeep: opts.platformOpts.grokKeepEnv } : {}),
+        log,
+        onChild: (child) => {
+          grokProbeChild = child;
+          watchGrok(child);
+          child.unref();
+          unrefStream(child.stdin);
+          unrefStream(child.stdout);
+          unrefStream(child.stderr);
+          if (stale()) { try { child.kill("SIGTERM"); } catch { /* gone */ } }
+        },
+      });
+      if (!stale()) rememberGrokProbe(facts, gen);
+    } finally {
+      grokChecking = false;
+      grokProbeEndedAt = now();
+      if (gen === grokProbeGen) grokProbeChild = null;
+    }
+  }
+  function startGrokProbe(): void {
+    if (!grokWanted || grokChecking || bridgeClosing) return;
+    grokChecking = true;
+    const gen = ++grokProbeGen;
+    void runGrokProbeBody(gen);
+  }
+  /** A paired hello refreshes a result older than 30 s. It does not wait. */
+  function refreshGrokProbe(): void {
+    const age = grokCache ? now() - Math.max(grokCache.at, grokProbeEndedAt) : Number.POSITIVE_INFINITY;
+    if (age > 30_000) startGrokProbe();
+  }
+  function stopGrokProbe(): Promise<void> {
+    grokProbeGen += 1;
+    const c = grokProbeChild;
+    grokProbeChild = null;
+    if (!c) return Promise.resolve();
+    return endGrokChild(c);
+  }
+  function waitGrokProbeDone(): Promise<void> {
+    if (!grokChecking) return Promise.resolve();
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setInterval>;
+      const cap = setTimeout(() => { clearInterval(timer); resolve(); }, 2000);
+      timer = setInterval(() => {
+        if (!grokChecking) { clearInterval(timer); clearTimeout(cap); resolve(); }
+      }, 20);
+    });
+  }
+  function grokHelloEntry(): Record<string, unknown> {
+    const c = grokCache;
+    const installed = grokWanted && (c?.installed ?? false);
+    const supported = grokWanted && (c?.supported ?? false);
+    const account = grokWanted ? (c?.account ?? "unknown") : "unknown";
+    const models = grokWanted ? (c?.models ?? []) : [];
+    const ready = installed && supported && account === "grok" && models.some((m) => m.default);
+    const grok: Record<string, unknown> = {
+      id: "grok", name: "Grok", installed, version: grokWanted ? (c?.version ?? null) : null, supported, account,
+      ready, billing: "grok-subscription", models, efforts: [...GROK_EFFORTS],
+      codeTurns: false, images: ready, delegateCoding: false, approvals: ["session"], research: false,
+    };
+    if (grokWanted && grokChecking) grok.checking = true;
+    if (!grokWanted) grok.reason = GROK_NOT_INSTALLED;
+    else if (c?.reason) grok.reason = c.reason;
+    return grok;
+  }
   function enginesHello(): Record<string, unknown>[] {
     const c = codexCache;
     const installed = codexWanted && (c?.installed ?? false);
@@ -16950,7 +17250,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       claude.ready = false;
       claude.reason = opts.claudeNotReady;
     }
-    return [claude, codex];
+    return [claude, codex, grokHelloEntry()];
   }
 
   /**
@@ -16992,6 +17292,79 @@ export function createBridge(opts: BridgeOptions = {}) {
     let notes: string[] = [...leftNotes];
     try { notes = [...leftNotes, ...(await codexGuardAfter(g, { leftovers: codexLeftoverRisk(g.folder, leftNotes) }))]; } catch (e) { log(`codex: the check after a code turn failed (${String((e as ErrLike)?.message ?? e).slice(0, 120)})`); codexGuardBlock(g.folder, "after-failed"); notes = [...leftNotes, CODEX_AFTER_FAILED_MSG]; }
     return withCodexNotes(out, [...g.notes, ...notes, ...askNotes]);
+  }
+
+  /**
+   * One Grok chat turn. The child runs in the bridge's own work folder, never in the person's project.
+   * Stop, a closed page and the bridge's close all end it: session/cancel first, then the process.
+   */
+  async function runGrok(turn: Turn, mode: ClaudeMode, prompt: string): Promise<RunClaudeOut> {
+    const launch = getGrokLaunch();
+    if (!launch.ok) return { error: launch.reason, sessionId: mode.sessionId, model: "", bridgeRefused: true };
+    const made = ensureGrokHome();
+    if (!made.ok) return { error: GROK_HOME_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true };
+    const text = turn.images.length > 0 && !prompt.trim() ? IMAGE_DEFAULT_PROMPT : prompt;
+    const system = grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web, turn.tools.map((t) => t.name));
+    const hold: { current: { cancel(): void; sessionId: string | null; pid: number | null } | null } = { current: null };
+    const resume = mode.resume && mode.sessionId ? mode.sessionId : "";
+    const out = await runGrokTurn({
+      launch: grokLaunchOf(launch),
+      cwd: workDir,
+      env,
+      grokHome: grokHomeDir,
+      profilePath: made.profilePath,
+      system,
+      prompt: text,
+      images: turn.images,
+      ...(turn.model ? { model: turn.model } : {}),
+      ...(turn.effort ? { effort: turn.effort } : {}),
+      ...(resume ? { resumeSessionId: resume } : {}),
+      gilb: { url: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}` },
+      anyModel: opts.grokAnyModel === true,
+      clampEffort,
+      limits: { idleMs: GROK_IDLE_MS, turnMaxMs: GROK_TURN_MAX_MS },
+      log,
+      onChild: (child) => {
+        (child as unknown as Record<symbol, true>)[GROK_CHILD] = true;
+        grokHolds.set(child, hold);
+        turn.child = child;
+        watchGrok(child);
+      },
+      onStatus: (status) => {
+        turn.send("status", {
+          engine: "grok",
+          account: "grok",
+          tools: turn.tools.map((t) => t.name),
+          mcpServers: [{ name: "gilb", tools: turn.tools.length }],
+          model: status.model,
+        });
+      },
+      isCancelled: () => turn.cancelRequested || turn.closed || bridgeClosing,
+      noPaths: codexNoPaths,
+      ...(opts.platformOpts?.platform ? { platform: opts.platformOpts.platform } : {}),
+      ...(opts.platformOpts?.grokKeepEnv ? { extraKeep: opts.platformOpts.grokKeepEnv } : {}),
+      hold,
+    });
+    turn.child = null;
+    for (const id of [...turn.pending.keys()]) cancelCall(turn, id);
+    for (const a of [...turn.approvals.values()]) a.settle(false, "The turn ended.");
+    if (out.answer !== undefined && !out.error) {
+      const usage = grokTurnUsage(out.usage, out.model, out.contextTokens);
+      return {
+        result: { type: "result", result: out.answer, is_error: false },
+        sessionId: out.sessionId,
+        model: out.model,
+        ...(usage ? { grokUsage: usage } : {}),
+      };
+    }
+    return {
+      error: out.error ?? GROK_NO_ANSWER_MSG,
+      sessionId: out.sessionId || mode.sessionId,
+      model: out.model,
+      ...(out.bridgeRefused ? { bridgeRefused: true as const } : {}),
+      ...(out.signInRefused ? { apiKeyRefused: true } : {}),
+      ...(out.resumeFailed ? { resumeFailed: true as const } : {}),
+    };
   }
 
   /** S-FREE-4a: may this Codex code hand-off still start? No once it or its turn was stopped or ended, its page is unpaired, its turn no longer waits for the call, or the bridge closes. */
@@ -17940,14 +18313,14 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (imgCheck.images.length > 0) return json(res, 400, { error: "A web turn cannot carry pictures." });
       if (researchOff) return json(res, 409, { error: RESEARCH_NOT_AVAILABLE });
     }
-    // An engine the bridge does not know is refused before any model check, so a typo never starts a child.
-    if (body.engine !== undefined && body.engine !== "claude" && body.engine !== "codex") return json(res, 400, { error: "That engine is not known." });
+    // An engine the bridge does not know is refused before any model check, so a typo never starts a child. A new name is not Claude.
+    if (body.engine !== undefined && body.engine !== "claude" && body.engine !== "codex" && body.engine !== "grok") return json(res, 400, { error: "That engine is not known." });
     const me = callerKey(req);
     // A usable parent decides the engine. The full hand-off checks stay below, so a missing parent is still 404 in the same place.
     const hinted = typeof body.parentTurnId === "string" && body.parentTurnId ? turns.get(body.parentTurnId) : undefined;
     const engineParent = hinted && !hinted.closed && !hinted.cancelRequested && hinted.owner === me ? hinted : null;
     if (engineParent && body.engine !== undefined && body.engine !== engineParent.engine) return json(res, 400, { error: "A hand-off runs on its turn's engine." });
-    const engine: "claude" | "codex" = engineParent ? engineParent.engine : body.engine === "codex" ? "codex" : "claude";
+    const engine: BridgeEngineId = engineParent ? engineParent.engine : body.engine === "codex" ? "codex" : body.engine === "grok" ? "grok" : "claude";
     // MX2a: `helpers.coding` may be `{ engine, model }`. An object naming this turn's own engine is the plain model string from here on (the same body as ever);
     // an object naming the other engine is checked here, before any child, and in this batch is always refused at the last check (the bridge cannot run it yet).
     if (isPlainObject(body.helpers) && isPlainObject(body.helpers.coding)) {
@@ -17988,6 +18361,17 @@ export function createBridge(opts: BridgeOptions = {}) {
       if ("error" in parsedHelpers) return json(res, 400, { error: parsedHelpers.error });
       parsedEfforts = parseHelperEfforts(body, CODEX_EFFORTS);
       if ("error" in parsedEfforts) return json(res, 400, { error: parsedEfforts.error });
+    } else if (engine === "grok") {
+      // Grok is chat only. These are refused before any child. A model must be grok-… and one hello is holding. An effort outside the five is refused; one the model lacks is clamped later.
+      if (body.delegateCoding !== undefined && typeof body.delegateCoding !== "boolean") return json(res, 400, { error: BAD_REQUEST });
+      if (body.mode === "code" || body.delegateCoding === true || body.helpers !== undefined) return json(res, 400, { error: GROK_CHAT_ONLY });
+      if (typeof body.model === "string") {
+        const held = grokCache?.models ?? [];
+        if (!body.model.startsWith("grok-") || !grokModelAllowed(body.model, { anyModel: opts.grokAnyModel === true }) || !held.some((m) => m.id === body.model)) return json(res, 400, { error: GROK_MODEL_MSG });
+      } else if (body.model !== undefined) return json(res, 400, { error: GROK_MODEL_MSG });
+      if (body.effort !== undefined && (typeof body.effort !== "string" || !(GROK_EFFORTS as readonly string[]).includes(body.effort))) return json(res, 400, { error: GROK_MODEL_MSG });
+      parsedHelpers = { helpers: {} };
+      parsedEfforts = { helperEfforts: {} };
     } else {
       // The model and the effort the person chose (chat and code turns); delegateCoding is for code turns only.
       if (body.model !== undefined && !modelAllowed(body.model)) return json(res, 400, { error: "That model is not allowed." });
@@ -18032,7 +18416,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // A turn of another pairing is answered exactly like an unknown one.
       if (!parent || parent.closed || parent.cancelRequested || parent.owner !== me) return json(res, 404, { error: "The turn that asked for this hand-off is not running." });
       if (parent.parent) return json(res, 400, { error: "A hand-off cannot hand off again." });
-      if (isWeb && (parent.code || parent.live)) return json(res, 409, { error: RESEARCH_NOT_AVAILABLE });
+      if (isWeb && (parent.code || parent.live || parent.engine === "grok")) return json(res, 409, { error: RESEARCH_NOT_AVAILABLE });
       if (isWeb && body.parentCallId === undefined) return json(res, 409, { error: RESEARCH_GONE });
       if (body.parentCallId !== undefined) {
         const raw = body.parentCallId;
@@ -18202,8 +18586,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       ...(clientRef ? { clientRef } : {}),
       // Background job runtime: a code turn keeps its CLI session open, numbers its events and lets the page leave and come back.
       // Only a page that asks for it (`live: true`, a page that can re-attach) gets a live turn; an older page keeps the one-shot turn that ends with its request.
-      ...(isCode && !parent && liveInputOn && body.live === true && engine !== "codex" ? { live: { log: new TurnLog(opts.liveLog?.maxEvents, opts.liveLog?.maxBytes), attached: new Set<ServerResponse>(), bg: new Map<string, string>(), all: new Set<string>(), awaitingResult: false, pending: [], answers: 0, progressAt: -Infinity, cliStopLine: "", stdinClosed: false, resultSeen: false, lastEventAt: now(), toolCtx, texts: toolCtx ? [toolCtx.userText] : [], pages: new Map() } satisfies LiveState } : {}),
-      ...(isCode && !parent && !(liveInputOn && body.live === true && engine !== "codex") ? { inputQueue: [] as string[] } : {}),
+      ...(isCode && !parent && liveInputOn && body.live === true && engine === "claude" ? { live: { log: new TurnLog(opts.liveLog?.maxEvents, opts.liveLog?.maxBytes), attached: new Set<ServerResponse>(), bg: new Map<string, string>(), all: new Set<string>(), awaitingResult: false, pending: [], answers: 0, progressAt: -Infinity, cliStopLine: "", stdinClosed: false, resultSeen: false, lastEventAt: now(), toolCtx, texts: toolCtx ? [toolCtx.userText] : [], pages: new Map() } satisfies LiveState } : {}),
+      ...(isCode && !parent && !(liveInputOn && body.live === true && engine === "claude") ? { inputQueue: [] as string[] } : {}),
       ...(isWeb ? { web: { addresses: [], searchIds: new Set<string>(), store: new PageStore(), slot: new FindingsSlot(), waiters: new Set<() => void>(), refused: false, answered: false } satisfies WebRun } : {}),
     };
     if (parent) {
@@ -18279,7 +18663,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         content: webContent,
         model: model || turn.model,
         ...(turn.effort ? { effort: turn.effort } : {}),
-        payer: turn.engine === "codex" ? "person-codex" : "person-claude-code",
+        payer: turn.engine === "codex" ? "person-codex" : turn.engine === "grok" ? "person-grok" : "person-claude-code",
       });
     };
     // A hand-off (a code one too) is stopped by the bridge after HOP_MAX_MS, whatever the page does. A Claude code turn has no wall-clock limit of its own, and the turn's CLI itself waits
@@ -18373,7 +18757,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
       if (!anyObject) return;
       // A process that survived the stop of an earlier turn and is still alive could change the folder or .git while git runs (FN4).
-      if (residual.size > 0 && !(platform === "win32" && !turn.computer && turn.engine !== "codex")) { // a Codex code turn runs commands on Windows too (8a), so its leftovers are looked for
+      if (residual.size > 0 && !(platform === "win32" && !turn.computer && turn.engine === "claude")) { // a Codex code turn runs commands on Windows too (8a), so its leftovers are looked for
         const rows = await procList();
         if (!rows || stillMatching([...residual], rows).length > 0) {
           const reason = "A process left from an earlier turn is still running, so the changes made outside the chat were not saved.";
@@ -18418,7 +18802,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       // Nothing of the turn may still run while the bridge's git does: it could change .git between the checks and git.
       // This looks only at THIS turn's own processes. What stops a second writer in the same .git is not this check: the busy guard (held until the save has finished) and the private
       // git dir `git add` runs in. Windows outside computer mode is files-only (no command tool), so the turn starts no process of its own; the look (a PowerShell start, seconds) is skipped there.
-      const alive = platform === "win32" && !turn.computer && turn.engine !== "codex" ? null : await turnProcsStillAlive(turn.codePids);
+      const alive = platform === "win32" && !turn.computer && turn.engine === "claude" ? null : await turnProcsStillAlive(turn.codePids);
       if (alive) {
         if (noChangeSeen) return; // nothing was seen to save: no error for a process that still runs
         log(`git save in ${cleanForLog(path.basename(folder))}: ${cleanForLog(alive)}`);
@@ -18454,7 +18838,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     /** One answer of the CLI as the page's event: `message`, or `error` when the CLI called it one. */
     const sendAnswer = (result: ClaudeEvent, model: string, lastStep: StepUsage | undefined, sid: string, codexUsage?: TurnUsage) => {
       if (result.is_error) {
-        send("error", { message: `${turn.engine === "codex" ? "Codex" : "Claude Code"}: ${String(result.result ?? "the turn failed").slice(0, 500)}` });
+        send("error", { message: `${turn.engine === "codex" ? "Codex" : turn.engine === "grok" ? "Grok" : "Claude Code"}: ${String(result.result ?? "the turn failed").slice(0, 500)}` });
         return;
       }
       if (turn.diag) turn.diag.outLen = String(result.result ?? "").length; // --diag: the length of the answer text the turn returns (the last one of a live turn)
@@ -18472,6 +18856,24 @@ export function createBridge(opts: BridgeOptions = {}) {
           sessionId: sid,
           ...(usage ? { usage } : {}),
           ...(codexStats ? { replyStats: codexStats } : {}),
+          ...(turn.budgetSpent ? { budgetSpent: true } : {}),
+        });
+        return;
+      }
+      if (turn.engine === "grok") {
+        // Usage is only for the person's turn. A hand-off's message leaves it out. Counts Grok did not send are left out.
+        const usage = parent ? undefined : codexUsage;
+        const grokStats = parent ? undefined : codexReplyStats(codexUsage);
+        send("message", {
+          role: "assistant",
+          content: String(result.result ?? ""),
+          model,
+          ...(turn.effort ? { effort: turn.effort } : {}),
+          payer: "person-grok",
+          engine: "grok",
+          sessionId: sid,
+          ...(usage ? { usage } : {}),
+          ...(grokStats ? { replyStats: grokStats } : {}),
           ...(turn.budgetSpent ? { budgetSpent: true } : {}),
         });
         return;
@@ -18514,9 +18916,9 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (turn.cancelRequested) {
         send("error", { message: "The turn was cancelled." });
       } else if (out.error || !out.result) {
-        send("error", { message: out.error ?? (turn.engine === "codex" ? "Codex gave no answer." : "Claude Code gave no answer.") });
+        send("error", { message: out.error ?? (turn.engine === "codex" ? "Codex gave no answer." : turn.engine === "grok" ? GROK_NO_ANSWER_MSG : "Claude Code gave no answer.") });
       } else if (!L || L.answers === 0) {
-        sendAnswer(out.result, out.model, out.lastStep, out.sessionId, out.codexUsage);
+        sendAnswer(out.result, out.model, out.lastStep, out.sessionId, turn.engine === "grok" ? out.grokUsage : out.codexUsage);
       }
     };
     // A live turn shows each result when the CLI writes it (V1), after the folder's changes so far.
@@ -18548,7 +18950,7 @@ export function createBridge(opts: BridgeOptions = {}) {
           releaseHop?.();
         }
       };
-      const run = (m: ClaudeMode, text: string, onRes?: typeof onResult) => (turn.engine === "codex" ? (turn.web ? runCodexWeb(turn, m, text) : releaseHop ? runCodeHop(m, text) : runCodex(turn, m, text)) : runClaude(turn, m, text, onRes));
+      const run = (m: ClaudeMode, text: string, onRes?: typeof onResult) => (turn.engine === "codex" ? (turn.web ? runCodexWeb(turn, m, text) : releaseHop ? runCodeHop(m, text) : runCodex(turn, m, text)) : turn.engine === "grok" ? runGrok(turn, m, text) : runClaude(turn, m, text, onRes));
       let sessionId = resumeId || crypto.randomUUID();
       try {
         await saveOutside();
@@ -18557,9 +18959,10 @@ export function createBridge(opts: BridgeOptions = {}) {
       }
       let out = await run({ sessionId, resume: Boolean(resumeId) }, resumeId ? prompt : `${freshPrompt}${webLimit}`, onResult);
       // A turn the bridge itself refused is not retried: a retry would hide the true reason and run Claude Code again after a safety refusal.
-      const claudeRetry = turn.engine !== "codex" && resumeId && (out.error || out.result?.num_turns === 0) && !out.apiKeyRefused && !out.bridgeRefused && !turn.closed && !turn.cancelRequested;
+      const claudeRetry = turn.engine === "claude" && resumeId && (out.error || out.result?.num_turns === 0) && !out.apiKeyRefused && !out.bridgeRefused && !turn.closed && !turn.cancelRequested;
       const codexRetry = turn.engine === "codex" && !!resumeId && out.resumeFailed === true && !turn.closed && !turn.cancelRequested;
-      if (claudeRetry || codexRetry) {
+      const grokRetry = turn.engine === "grok" && !!resumeId && out.resumeFailed === true && !turn.closed && !turn.cancelRequested;
+      if (claudeRetry || codexRetry || grokRetry) {
         // The session is gone (different folder, cleaned up): start a new one with the thread as text.
         sessionId = crypto.randomUUID();
         out = await run({ sessionId, resume: false }, `${freshPrompt}${webLimit}`, onResult);
@@ -20386,6 +20789,7 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (paired) {
         recheckSavedFolder();
         refreshCodexProbe();
+        refreshGrokProbe();
       }
       return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, helpers: helperOptions(), images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] }, git: { save: true, push: true } }, // liveTurns is for a paired page only (like `update`): the unpaired hello stays the 0.3.22 answer (keepRoot S7). A page asks for `live: true` only when it is true, because an older bridge ignores `live` and runs a one-shot turn.
   ...(hasSecret(req, origin) ? { styleApply: true, update: await updateHello(), ...(latestLimits ? { limits: latestLimits } : {}), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), ...(researchOff ? {} : { webHop: 1 }), handoffLocalTools: true, access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}), engines: enginesHello(), crossCoder: crossCoderPairs() } : {}) });
@@ -20744,6 +21148,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     closeListingDeadline = Date.now() + SNAPSHOT_CAP_MS;
     closeCapLogged = false;
     const probeStopped = stopCodexProbe().then(() => waitProbeDone());
+    const grokProbeStopped = stopGrokProbe().then(() => waitGrokProbeDone());
     const previewsClosed = closeAllPreviews();
     const stopChat = async (c: ChildProcess) => {
       if (c.exitCode !== null || c.signalCode !== null) return;
@@ -20752,11 +21157,12 @@ export function createBridge(opts: BridgeOptions = {}) {
       // that ignores SIGTERM is gone when close() returns and still cannot hold close() longer than the budget.
       await withinListingBudget(Promise.all([killChild(c, env, { ...opts.platformOpts, graceMs: Math.min(opts.killGraceMs ?? KILL_GRACE_MS, listingLeft()) }), gone]));
     };
-    // Two stops, side by side, one owner per child. liveChat holds only Claude chat children (added where claude is spawned) and codexLive only Codex children, so no
-    // pid is in both. A Codex child (also reachable through `turns`) is ended by stopCodexProcess, whose per-child job is shared, so it is signalled once. The Codex
-    // stop keeps its own bounds (CODEX_TREE_LIST_MS per read, the Codex grace); main's listing budget governs the Claude path and killAllTracked.
-    // codexLive still holds a child whose turn already dropped turn.child. Close waits until those pids are gone.
-    const stopped = Promise.all([...turns.values()].map((t) => stopChild(t.child)).concat([...liveGroups.values()].map((c) => stopChild(c)), [...codexLive].map((c) => stopCodexProcess(c, codexKillOpts())), [...liveChat].map(stopChat))).then(() => killAllTracked()).then(() => previewsClosed).then(() => probeStopped).then(() => endGitSaves());
+    // Two stops, side by side, one owner per child. liveChat holds only Claude chat children (added where claude is spawned), codexLive only Codex children and
+    // grokLive only Grok children, so no pid is in two of those sets. A Codex child (also reachable through `turns`) is ended by stopCodexProcess, whose per-child
+    // job is shared, so it is signalled once. A Grok child is ended by endGrokChild (session/cancel when the turn still has a handle, otherwise SIGTERM, then SIGKILL).
+    // The Codex stop keeps its own bounds (CODEX_TREE_LIST_MS per read, the Codex grace); main's listing budget governs the Claude path and killAllTracked.
+    // codexLive and grokLive still hold a child whose turn already dropped turn.child. Close waits until those pids are gone.
+    const stopped = Promise.all([...turns.values()].map((t) => stopChild(t.child)).concat([...liveGroups.values()].map((c) => stopChild(c)), [...codexLive].map((c) => stopCodexProcess(c, codexKillOpts())), [...grokLive].map((c) => endGrokChild(c)), [...liveChat].map(stopChat))).then(() => killAllTracked()).then(() => previewsClosed).then(() => probeStopped).then(() => grokProbeStopped).then(() => endGitSaves());
     return stopped.then(() => new Promise<void>((resolve) => {
       // The children are dead by now, so a response still open belongs to a dead turn. server.close() closes only the connections that are idle
       // at the moment it is called, so close those first, and give a response that is finishing its last write a short grace before cutting the rest.
@@ -20823,8 +21229,9 @@ export function createBridge(opts: BridgeOptions = {}) {
             sweepLeftovers().then(() => resolve(port), () => resolve(port));
             recordLockStart();
             void winAdmin(); // S-WIN2d-8a: asked once, off the start-up path
-            // Hello never waits for this. It asks Codex, once, who is signed in and which models it has.
+            // Hello never waits for this. It asks Codex and Grok, once, who is signed in and which models each has.
             startCodexProbe();
+            startGrokProbe();
           });
         });
       } catch (e) {
@@ -20844,6 +21251,12 @@ export function createBridge(opts: BridgeOptions = {}) {
         try { c.kill("SIGKILL"); } catch { /* gone */ }
         const seen = (c as unknown as Record<symbol, CodexTree | undefined>)[CODEX_TREE]?.seen;
         if (seen) codexSeen.push(seen);
+      }
+      // Grok children (turn, hand-off, probe), the same last resort. This runs before the process-list read, so a missing list still ends them.
+      for (const c of grokLive) {
+        if (c.pid === undefined || c.exitCode !== null || c.signalCode !== null) continue;
+        if (platform !== "win32") { try { process.kill(-c.pid, "SIGKILL"); } catch { /* gone */ } }
+        try { c.kill("SIGKILL"); } catch { /* gone */ }
       }
       const rows = (opts.procListSync ?? (() => listProcsSync(platform)))();
       if (!rows) return;
@@ -20899,6 +21312,9 @@ export function parseCli(argv: string[]) {
     modes,
     claude: val("--claude"),
     codex: val("--codex"),
+    grok: val("--grok"),
+    /** `--grok-any-model`: hidden from the usage line. Tests and measured runs may use a model below Grok 5. */
+    grokAnyModel: argv.includes("--grok-any-model"),
     port: val("--port") === undefined ? undefined : Number(val("--port")),
     allowOrigins: valAll("--allow-origin"),
     allowOrigin: val("--allow-origin"),
@@ -20930,6 +21346,17 @@ export type CliOptions = ReturnType<typeof parseCli>;
  */
 export function codexBinOption(cli: { codex?: string | undefined }): { codexBin: string } {
   return { codexBin: cli.codex ?? "codex" };
+}
+
+/**
+ * The Grok binary the command line passes into {@link createBridge}.
+ * No `--grok` flag means the name `grok`, so a bridge started from the command line always looks for Grok.
+ * `createBridge` itself does not: it uses Grok only when `grokBin` is a non-empty string.
+ * @param cli The object {@link parseCli} returned.
+ * @returns The `grokBin` option.
+ */
+export function grokBinOption(cli: { grok?: string | undefined }): { grokBin: string } {
+  return { grokBin: cli.grok ?? "grok" };
 }
 
 const xmlEsc = (t: unknown) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -21040,11 +21467,12 @@ const serviceFiles = (opts: CliOptions, home: string, platform: string = process
 /** Today's refusal when `claude` cannot be found. Kept as its own sentence so a computer with no Codex still sees it unchanged. */
 const CLAUDE_NOT_FOUND_INSTALL = "Claude Code (`claude`) was not found. Install it and run `claude auth login`, then run --install again.";
 
-/** The arguments `--install` records. `--codex` sits after `--claude` when that binary was found, and is left out when it was not. */
-function serviceEngineArgs(port: number, stateDir: string, claudeBin: string | null, codexBin: string | null, extraOrigins: string[], workspace: string | undefined): string[] {
+/** The arguments `--install` records. `--codex` and `--grok` sit after `--claude` when that binary was found, and are left out when it was not. */
+function serviceEngineArgs(port: number, stateDir: string, claudeBin: string | null, codexBin: string | null, extraOrigins: string[], workspace: string | undefined, grokBin: string | null = null): string[] {
   const args = ["--port", String(port)];
   if (claudeBin) args.push("--claude", claudeBin);
   if (codexBin) args.push("--codex", codexBin);
+  if (grokBin) args.push("--grok", grokBin);
   args.push("--state-dir", stateDir);
   for (const origin of extraOrigins) args.push("--allow-origin", origin);
   if (workspace) args.push("--workspace", workspace);
@@ -21053,12 +21481,14 @@ function serviceEngineArgs(port: number, stateDir: string, claudeBin: string | n
 
 /**
  * Billing lines of an install message. The Claude line stays the sentence `--install` has always printed.
- * A ChatGPT line is added only when Codex passed. A Claude that did not pass is named in one sentence.
+ * A ChatGPT line is added only when Codex passed. A Grok line is added only when Grok passed.
+ * A Claude that did not pass is named in one sentence. The fourth argument defaults to false, so a caller that omits it prints the same lines as before.
  */
-function installBillingBlock(claudeReady: boolean, codexPlan: string | null | undefined, claudeReason: string | undefined): string {
+function installBillingBlock(claudeReady: boolean, codexPlan: string | null | undefined, claudeReason: string | undefined, grokReady = false): string {
   const lines: string[] = [];
   if (claudeReady) lines.push("  Billing: Claude subscription (checked at every start; never an API key)");
   if (codexPlan !== undefined) lines.push(`  Billing: ${codexBillingLine(codexPlan)}`);
+  if (grokReady) lines.push("  Billing: the person's Grok subscription");
   if (claudeReason) lines.push(`  Claude Code is not ready on this computer: ${firstReasonSentence(claudeReason)}`);
   return lines.join("\n");
 }
@@ -21085,8 +21515,37 @@ async function codexInstallFacts(opts: CliOptions, deps: ServiceDeps, platform: 
 }
 
 /**
- * `--install`: checks Claude Code first, then Codex. It installs when at least one is ready.
- * A computer with no Codex, and a Claude check that fails, sees the same refusal as before.
+ * Where Grok is, and whether it is ready, for `--install`.
+ * A test that injects `check` and does not inject `checkGrok` gets "not installed" without a lookup and without a process.
+ * `capMs` set: wait at most that long. Past it, the path already found is kept and `unchecked` is set. `null`: wait for the check.
+ * @param opts The command line. `--grok` overrides the name `grok`.
+ * @param deps Service seams. The real command line sets neither Grok seam.
+ * @param platform `win32` or the platform this process is on.
+ */
+async function grokInstallFacts(opts: CliOptions, deps: ServiceDeps, platform: string, capMs: number | null): Promise<{ path: string | null; check: Awaited<ReturnType<typeof checkGrokReady>>; unchecked: boolean }> {
+  // A test that stubs only the Claude check must not touch Grok (this computer's `grok` would otherwise be found and probed).
+  if (deps.check !== undefined && deps.checkGrok === undefined) {
+    return { path: null, check: { ok: false, installed: false, reason: GROK_NOT_INSTALLED }, unchecked: false };
+  }
+  const name = opts.grok ?? "grok";
+  const plat = platform === "win32" ? "win32" : process.platform;
+  const lookupEnv = grokLookupEnv(deps.env, deps.home, plat);
+  const found = deps.resolveGrok ? deps.resolveGrok(name, lookupEnv, deps.home, plat) : resolveCodexBin(name, lookupEnv, deps.home, plat, deps.nodePath);
+  const checker = deps.checkGrok ?? checkGrokReady;
+  const platformOpts: PlatformOpts = { platform: plat, home: deps.home, nodePath: deps.nodePath, ...(deps.files ? { files: deps.files } : {}) };
+  const pending = checker(found ?? name, deps.env, platformOpts, opts.grokAnyModel === true, opts.stateDir);
+  if (capMs === null) return { path: found, check: await pending, unchecked: false };
+  const check = await new Promise<Awaited<ReturnType<typeof checkGrokReady>> | "timeout">((resolve, reject) => {
+    const timer = setTimeout(() => resolve("timeout"), capMs);
+    pending.then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
+  });
+  if (check === "timeout") return { path: found, check: { ok: false, installed: found !== null, reason: "Grok: not checked yet" }, unchecked: true };
+  return { path: found, check, unchecked: false };
+}
+
+/**
+ * `--install`: checks Claude Code first, then Codex, then Grok. It installs when at least one is ready.
+ * A computer with no Codex and no Grok, and a Claude check that fails, sees the same refusal as before.
  * deps: { launchctl, uid, home, nodePath, file, env, log }
  */
 export async function serviceInstall(opts: CliOptions, deps: ServiceDeps): Promise<ServiceResult> {
@@ -21111,17 +21570,29 @@ export async function serviceInstall(opts: CliOptions, deps: ServiceDeps): Promi
     if (!login.ok) claudeReason = login.reason;
   }
   let codexPath: string | null = null;
+  let grokPath: string | null = null;
   // undefined: no ChatGPT billing line. null: Codex is ready and named no plan.
   let codexPlan: string | null | undefined;
+  let grokReady = false;
+  let grokUnchecked = false;
+  /** When Claude or Codex can already start the bridge, Grok is given this long and no more. */
+  const grokCap = deps.grokInstallCapMs ?? 20_000;
   if (claudeReason) {
     const codex = await codexInstallFacts(opts, deps, platform);
-    if (!codex.check.ok) {
-      // No Codex on this computer: the refusal is today's sentence, with nothing about Codex added.
-      if (!codex.check.installed) return { ok: false, message: claudeBin ? `Not installed.\n${claudeReason}` : claudeReason };
-      return { ok: false, message: `Not installed.\nClaude Code: ${claudeReason}\nCodex: ${codex.check.reason}` };
+    const grok = await grokInstallFacts(opts, deps, platform, codex.check.ok ? grokCap : null);
+    if (!codex.check.ok && !grok.check.ok) {
+      // Neither Codex nor Grok on this computer: the refusal is today's sentence, with nothing about them added.
+      if (!codex.check.installed && !grok.check.installed) return { ok: false, message: claudeBin ? `Not installed.\n${claudeReason}` : claudeReason };
+      const lines = [`Claude Code: ${claudeReason}`];
+      if (codex.check.installed) lines.push(`Codex: ${codex.check.reason}`);
+      if (grok.check.installed && !grok.unchecked) lines.push(`Grok: ${grok.check.reason}`);
+      return { ok: false, message: `Not installed.\n${lines.join("\n")}` };
     }
-    codexPath = codex.path;
-    codexPlan = codex.check.info.plan;
+    if (codex.check.ok) { codexPath = codex.path; codexPlan = codex.check.info.plan; }
+    else if (codex.check.installed) codexPath = codex.path;
+    if (grok.check.ok) { grokPath = grok.path; grokReady = true; }
+    else if (grok.unchecked) { grokPath = grok.path; grokUnchecked = true; }
+    else if (grok.check.installed) grokPath = grok.path;
   }
   const port = opts.port ?? DEFAULT_PORT;
   // Persisted in the LaunchAgent: the origins the person allowed at install time (checked now, so a typo never installs).
@@ -21133,17 +21604,22 @@ export async function serviceInstall(opts: CliOptions, deps: ServiceDeps): Promi
   }
   const accessBad = accessFlagProblem(opts.access);
   if (accessBad) return { ok: false, message: `Not installed.\n${accessBad}` };
-  // A passing Claude check looks up Codex only after those refusals, so a refused flag never starts Codex.
+  // A passing Claude check looks up Codex and Grok only after those refusals, so a refused flag never starts them.
   if (!claudeReason) {
     const codex = await codexInstallFacts(opts, deps, platform);
+    const grok = await grokInstallFacts(opts, deps, platform, grokCap);
     codexPath = codex.path;
     if (codex.check.ok) codexPlan = codex.check.info.plan;
+    grokPath = grok.path;
+    if (grok.check.ok) grokReady = true;
+    else if (grok.unchecked) grokUnchecked = true;
   }
-  const billingBlock = installBillingBlock(!claudeReason, codexPlan, claudeReason);
-  if (platform === "win32") return installWindows(opts, deps, { claudeBin, codexBin: codexPath, port, extraOrigins, billingBlock });
-  if (platform === "linux") return installLinux(opts, deps, { claudeBin, codexBin: codexPath, port, extraOrigins, billingBlock });
+  const billingBlock = installBillingBlock(!claudeReason, codexPlan, claudeReason, grokReady);
+  const grokNote = grokUnchecked ? "\n  Grok: not checked yet" : "";
+  if (platform === "win32") return installWindows(opts, deps, { claudeBin, codexBin: codexPath, grokBin: grokPath, port, extraOrigins, billingBlock, grokNote });
+  if (platform === "linux") return installLinux(opts, deps, { claudeBin, codexBin: codexPath, grokBin: grokPath, port, extraOrigins, billingBlock, grokNote });
   const f = serviceFiles(opts, home);
-  const args = serviceEngineArgs(port, f.stateDir, claudeBin, codexPath, extraOrigins, opts.workspace);
+  const args = serviceEngineArgs(port, f.stateDir, claudeBin, codexPath, extraOrigins, opts.workspace, grokPath);
   if (opts.noWeb) args.push("--no-web");
   if (opts.codexInstructions) args.push(`--codex-instructions=${opts.codexInstructions}`);
   if (opts.diag) args.push("--diag");
@@ -21184,7 +21660,7 @@ export async function serviceInstall(opts: CliOptions, deps: ServiceDeps): Promi
   return {
     ok: true,
     message: `Always-on bridge installed (${opts.label}). It starts when you log in and restarts if it stops.
-${billingBlock}
+${billingBlock}${grokNote}
   Log:     ${f.logFile}
   Get your pairing code:  node ${file} --code${flags}
   Check it:               node ${file} --status${flags}
@@ -21531,11 +22007,11 @@ const linuxServiceFiles = (opts: CliOptions, home: string) => {
   };
 };
 
-async function installLinux(opts: CliOptions, deps: ServiceDeps, ctx: { claudeBin: string | null; codexBin: string | null; port: number; extraOrigins: string[]; billingBlock: string }): Promise<ServiceResult> {
+async function installLinux(opts: CliOptions, deps: ServiceDeps, ctx: { claudeBin: string | null; codexBin: string | null; grokBin: string | null; port: number; extraOrigins: string[]; billingBlock: string; grokNote: string }): Promise<ServiceResult> {
   const { home, nodePath, file, log } = deps;
   const systemctl = deps.systemctl ?? runSystemctlUser;
   const f = linuxServiceFiles(opts, home);
-  const args = serviceEngineArgs(ctx.port, f.stateDir, ctx.claudeBin, ctx.codexBin, ctx.extraOrigins, opts.workspace);
+  const args = serviceEngineArgs(ctx.port, f.stateDir, ctx.claudeBin, ctx.codexBin, ctx.extraOrigins, opts.workspace, ctx.grokBin);
   if (opts.noWeb) args.push("--no-web");
   if (opts.codexInstructions) args.push(`--codex-instructions=${opts.codexInstructions}`);
   if (opts.diag) args.push("--diag");
@@ -21590,7 +22066,7 @@ async function installLinux(opts: CliOptions, deps: ServiceDeps, ctx: { claudeBi
     ok: true,
     message: `Always-on bridge installed (${opts.label}). It starts when you log in and restarts if it stops.
   ${answer}
-${ctx.billingBlock}
+${ctx.billingBlock}${ctx.grokNote}
   Log:     ${f.logFile}
   Get your pairing code:  node ${file} --code${flags}
   Check it:               node ${file} --status${flags}
@@ -21899,18 +22375,18 @@ function labelOnPort(f: WinFiles, sfs: ServiceFs, label: string, port: number): 
   return null;
 }
 
-async function installWindows(opts: CliOptions, deps: ServiceDeps, ctx: { claudeBin: string | null; codexBin: string | null; port: number; extraOrigins: string[]; billingBlock: string }): Promise<ServiceResult> {
+async function installWindows(opts: CliOptions, deps: ServiceDeps, ctx: { claudeBin: string | null; codexBin: string | null; grokBin: string | null; port: number; extraOrigins: string[]; billingBlock: string; grokNote: string }): Promise<ServiceResult> {
   const { home, nodePath, file, env } = deps;
-  const { claudeBin, codexBin, port, extraOrigins, billingBlock } = ctx;
+  const { claudeBin, codexBin, grokBin, port, extraOrigins, billingBlock } = ctx;
   const sfs = deps.sfs ?? realServiceFs;
   const exec = deps.exec ?? runExec;
   const { alive, sleep, now } = depsClock(deps);
   const hello = deps.hello ?? realHello;
   const f = serviceFilesWin(opts, home, "win32", env);
   // A % in a path would be expanded by Windows inside the command; refuse rather than start the wrong file.
-  const bad = [nodePath, file, claudeBin, codexBin, f.stateDir, f.launcher].filter((p): p is string => typeof p === "string").find((p) => p.includes("%"));
+  const bad = [nodePath, file, claudeBin, codexBin, grokBin, f.stateDir, f.launcher].filter((p): p is string => typeof p === "string").find((p) => p.includes("%"));
   if (bad) return { ok: false, message: `Not installed.\nThe path ${bad} contains a % sign, which Windows would expand inside the start-up command. Move the file to a folder without one.` };
-  const base = serviceEngineArgs(port, f.stateDir, claudeBin, codexBin, extraOrigins, opts.workspace);
+  const base = serviceEngineArgs(port, f.stateDir, claudeBin, codexBin, extraOrigins, opts.workspace, grokBin);
   if (opts.noWeb) base.push("--no-web");
   if (opts.codexInstructions) base.push(`--codex-instructions=${opts.codexInstructions}`);
   if (opts.diag) base.push("--diag");
@@ -21982,7 +22458,7 @@ async function installWindows(opts: CliOptions, deps: ServiceDeps, ctx: { claude
   return {
     ok: true,
     message: `Always-on bridge installed (${opts.label}). It starts when you log in and restarts if it stops.
-${billingBlock}
+${billingBlock}${ctx.grokNote}
   Log:     ${f.logFile}
   Get your pairing code:  node ${cmd} --code${flags}
   Check it:               node ${cmd} --status${flags}
@@ -22191,8 +22667,10 @@ export async function runSupervisor(cli: CliOptions, io: SuperviseIo = {}): Prom
 
   const bridgeFile = io.file ?? fs.realpathSync(fileURLToPath(import.meta.url));
   const childArgs = ["--port", String(cli.port ?? DEFAULT_PORT), "--claude", cli.claude ?? "claude", "--state-dir", f.stateDir];
-  // --install records --codex when it found Codex. A supervisor started with --codex passes that path to the bridge it restarts.
+  // --install records --codex and --grok when it found them. A supervisor started with those flags passes them to the bridge it restarts.
   if (cli.codex) childArgs.push("--codex", cli.codex);
+  if (cli.grok) childArgs.push("--grok", cli.grok);
+  if (cli.grokAnyModel) childArgs.push("--grok-any-model");
   for (const o of cli.allowOrigins ?? []) childArgs.push("--allow-origin", o);
   if (cli.workspace) childArgs.push("--workspace", cli.workspace);
   if (cli.noWeb) childArgs.push("--no-web");
@@ -22293,7 +22771,7 @@ async function main() {
   }
   const cli = parseCli(argv);
   if (cli.mode === "help") {
-    console.log(`Usage: node bridge.mjs [--port N] [--claude PATH] [--codex PATH] [--allow-origin ORIGIN]... [--state-dir DIR] [--workspace FOLDER] [--full-access] [--no-web] [--codex-instructions developer|base] [--diag [--diag-dump DIR]] [--access folder]
+    console.log(`Usage: node bridge.mjs [--port N] [--claude PATH] [--codex PATH] [--grok PATH] [--allow-origin ORIGIN]... [--state-dir DIR] [--workspace FOLDER] [--full-access] [--no-web] [--codex-instructions developer|base] [--diag [--diag-dump DIR]] [--access folder]
        node bridge.mjs --install | --uninstall | --status | --code | --unpair-all | --access-reset   (${process.platform === "win32" ? "Windows: starts at login with no window, through a per-user Run entry" : process.platform === "linux" ? "Linux: an always-on systemd user unit, no sudo" : "macOS: an always-on LaunchAgent"}; add --label L to use another label)
        node bridge.mjs --selftest   prints the build number and exits (the app's update uses it to check a new file)
        node bridge.mjs --rollback   puts the previous bridge file (kept as <file>.prev by an update) back; restart the bridge after it
@@ -22303,10 +22781,10 @@ async function main() {
     return;
   }
   // A misspelled option (--allow-orgin) must not be quietly ignored: the bridge would start without what the person asked for.
-  const KNOWN = new Set(["--port", "--claude", "--codex", "--allow-origin", "--state-dir", "--workspace", "--full-access", "--no-web", "--codex-instructions", "--diag", "--diag-dump", "--access", "--label", "--install", "--uninstall", "--status", "--code", "--unpair-all", "--access-reset", "--supervise", "--selftest", "--rollback", "--help", "-h"]);
+  const KNOWN = new Set(["--port", "--claude", "--codex", "--grok", "--grok-any-model", "--allow-origin", "--state-dir", "--workspace", "--full-access", "--no-web", "--codex-instructions", "--diag", "--diag-dump", "--access", "--label", "--install", "--uninstall", "--status", "--code", "--unpair-all", "--access-reset", "--supervise", "--selftest", "--rollback", "--help", "-h"]);
   const unknown = argv.filter((a) => a.startsWith("-") && !KNOWN.has(a.split("=")[0]!));
   if (unknown.length > 0) {
-    console.error(`Unknown option: ${unknown.join(" ")}\nOptions: --port, --claude, --codex, --allow-origin, --state-dir, --workspace, --full-access, --no-web, --codex-instructions, --diag, --diag-dump, --access, --label, --install, --uninstall, --status, --code, --unpair-all, --access-reset, --selftest, --rollback, --help`);
+    console.error(`Unknown option: ${unknown.join(" ")}\nOptions: --port, --claude, --codex, --grok, --allow-origin, --state-dir, --workspace, --full-access, --no-web, --codex-instructions, --diag, --diag-dump, --access, --label, --install, --uninstall, --status, --code, --unpair-all, --access-reset, --selftest, --rollback, --help`);
     process.exit(2);
   }
   if (cli.codexInstructions !== undefined && cli.codexInstructions !== "developer" && cli.codexInstructions !== "base") {
@@ -22413,7 +22891,13 @@ async function main() {
   const login = await checkSubscriptionLogin(claudeBin);
   // Codex is checked even when Claude is ready, so the banner can name both. Claude stays first.
   const codexCheck = await checkCodexReady(cli.codex ?? "codex");
-  const decision = decideStart(login, codexCheck);
+  // A ready Claude or Codex must not wait on Grok. At login the network is often down, and a Grok check can take 70 s,
+  // which would hold every Claude and Codex chat. The lookup is the command only (no child). The probe createBridge
+  // starts in the background fills hello. Grok is awaited only when neither of the others is ready.
+  const skipGrok = login.ok || codexCheck.ok;
+  const grokCheck = skipGrok ? undefined : await checkGrokReady(cli.grok ?? "grok", process.env, {}, cli.grokAnyModel === true, f.stateDir);
+  const grokFound = skipGrok && grokCommandFound(cli.grok ?? "grok", process.env);
+  const decision = decideStart(login, codexCheck, grokCheck);
   if (!decision.start) {
     console.error(`\nThe bridge did not start.\n${decision.message}\n`);
     writeStatus({ ok: false, reason: String(decision.message).replace(/\s+/g, " ").trim() });
@@ -22423,7 +22907,7 @@ async function main() {
   // bind must not overwrite the running one's token or status). Readable by this user only. `--code` uses it.
   const controlToken = crypto.randomBytes(32).toString("hex");
   installCrashNet({ log: (l) => console.log(`  ${l}`), secrets: () => [controlToken] }); // one stray socket error must not end every running job
-  const bridge = createBridge({ port, claudeBin, ...codexBinOption(cli), ...(login.ok ? {} : { claudeNotReady: login.reason }), controlToken, allowedOrigins, pairingsFile: f.pairingsFile, workDir: path.join(f.stateDir, "work"), workspace, fullAccess: cli.fullAccess, workspaceFile: path.join(f.stateDir, "workspace.json"), label: cli.label, stateDir: f.stateDir, noWeb: cli.noWeb, ...(cli.codexInstructions ? { codexInstructions: cli.codexInstructions as "developer" | "base" } : {}), diag: cli.diag, ...(cli.diagDump ? { diagDump: path.resolve(cli.diagDump) } : {}), log: (l) => console.log(`  ${l}`) });
+  const bridge = createBridge({ port, claudeBin, ...codexBinOption(cli), ...grokBinOption(cli), ...(cli.grokAnyModel ? { grokAnyModel: true } : {}), ...(login.ok ? {} : { claudeNotReady: login.reason }), controlToken, allowedOrigins, pairingsFile: f.pairingsFile, workDir: path.join(f.stateDir, "work"), workspace, fullAccess: cli.fullAccess, workspaceFile: path.join(f.stateDir, "workspace.json"), label: cli.label, stateDir: f.stateDir, noWeb: cli.noWeb, ...(cli.codexInstructions ? { codexInstructions: cli.codexInstructions as "developer" | "base" } : {}), diag: cli.diag, ...(cli.diagDump ? { diagDump: path.resolve(cli.diagDump) } : {}), log: (l) => console.log(`  ${l}`) });
   try {
     await bridge.start();
   } catch (e) {
@@ -22463,15 +22947,27 @@ async function main() {
     : codexCheck.installed
       ? `  Codex: not ready (${firstReasonSentence(codexCheck.reason)})`
       : "  Codex: not installed";
+  // The word is `grok`, not the path: the banner must not name where the binary sits.
+  // Skipped check: the command was found, or it was not. A finished check keeps the three lines it had.
+  const grokLine = grokCheck
+    ? (grokCheck.ok
+      ? `  Grok: your own \`grok\` ${grokCheck.info.version}; chat turns only, billed to the person's Grok subscription`
+      : grokCheck.installed
+        ? `  Grok: not ready (${firstReasonSentence(grokCheck.reason)})`
+        : "  Grok: not installed")
+    : grokFound
+      ? "  Grok: checking in the background"
+      : "  Grok: not installed";
   const billingText = decision.billingLines.map((line) => `  Billing:      ${line}`).join("\n");
   writeStatus({ ok: true, port: bridge.port, billing: decision.billingLines.join("; ") });
   console.log(`
 Gilb Claude Code bridge
   Listening:    http://127.0.0.1:${bridge.port}  (this computer only)
 ${billingText}
-                API keys are removed from every Claude Code and Codex run; none is ever used.
+                API keys are removed from every Claude Code, Codex and Grok run; none is ever used.
 ${claudeLine}
 ${codexLine}
+${grokLine}
   Codex instructions: ${cli.codexInstructions === "base" ? "base" : cli.codexInstructions === "developer" ? "developer" : "developer (default)"}${cli.diag ? "\n  Diagnostics: on (diag turn-start / turn-end lines in the log)" : ""}
 ${bridge.access === "computer" ? `  ${platform === "win32" ? FULL_ACCESS_NOTICE_WINDOWS : FULL_ACCESS_NOTICE}\n` : cli.fullAccess ? `  ${FULL_ACCESS_SAVED_FOLDER_NOTICE}\n` : ""}${bridge.workspacePath ? `  Code folder:  ${bridge.workspacePath}  (${bridge.access === "computer" ? "the start folder of a code turn; full computer access is on" : platform === "win32" ? "a code turn may read and edit files only there; it cannot run commands on Windows" : "a code turn may read, edit and run commands only there"})\n` : ""}
   Allowed apps: ${allowedOrigins.join(", ")}

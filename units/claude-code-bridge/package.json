@@ -1,6 +1,6 @@
 {
   "name": "@kaigilb/gilbplatformcode-claude-code-bridge",
-  "version": "0.10.10",
+  "version": "0.11.0",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
@@ -12,7 +12,8 @@
       "default": "./bridge/vite-plugin.mjs"
     },
     "./fake-claude.mjs": "./src/fake-claude.mjs",
-    "./fake-codex.mjs": "./src/fake-codex.mjs"
+    "./fake-codex.mjs": "./src/fake-codex.mjs",
+    "./fake-grok.mjs": "./src/fake-grok.mjs"
   },
   "files": ["src", "bridge"],
   "engines": { "node": ">=18" },

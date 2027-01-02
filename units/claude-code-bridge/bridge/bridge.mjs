@@ -12,9 +12,9 @@
 // What it is, and what it is NOT (decided, see README.md):
 //   * It runs the person's own official `claude` CLI as a child process (headless, stream-json). It never reads,
 //     copies, forwards or shows a Claude login token, and it holds no Anthropic API key.
-//   * Billing is the person's subscription, always: Claude Code, or Codex on a ChatGPT sign-in. The bridge starts when
-//     at least one of those is ready. API-key variables are removed from every child's environment, and a turn is
-//     stopped if the engine reports an API key.
+//   * Billing is the person's subscription, always: Claude Code, Codex on a ChatGPT sign-in, or Grok on a Grok
+//     subscription. The bridge starts when at least one of those is ready. API-key variables are removed from every
+//     child's environment, and a turn is stopped if the engine reports an API key.
 //   * It listens on 127.0.0.1 only, answers only the origins on its allow-list (the ones the
 //     host app built into this file; others only by an explicit --allow-origin), and needs a pairing secret that is first
 //     handed over by a short code printed in this terminal.
@@ -22,8 +22,9 @@
 //     is relayed to the app's page (which holds the person's DPoP key) and run on GilbPlatform from there, so no
 //     GilbPlatform token ever reaches this process.
 //   * Claude Code's built-in tools (shell, files, web) are switched off for these turns.
-//   * A turn may name engine "codex". That turn talks to the person's own Codex (`codex app-server`) instead of Claude
-//     Code, on their ChatGPT sign-in only, with only this chat's tools. A turn that names no engine is Claude Code.
+//   * A turn may name engine "codex" or engine "grok". Codex talks to the person's own Codex (`codex app-server`) on
+//     their ChatGPT sign-in. Grok talks to the person's own Grok (`grok agent`) on their Grok subscription, and answers
+//     in chat only. A turn that names no engine is Claude Code.
 //   * A hand-off to another agent (run_named_role, ask_agent_concept) runs as a NESTED turn of the same kind: the page
 //     opens it with `parentTurnId` (and `parentCallId` when it knows which call asked); it gets its own `claude -p` and
 //     its own MCP tool set, the same environment stripping, the same subscription check. One level only (a hand-off
@@ -7014,6 +7015,1478 @@ function codexWebReader(onAddress, hookLog, hopId) {
 
 return { CODEX_WEB_SERVER, CODEX_DISABLE_FEATURES, CODEX_WEB_VERSION_PREFIX, codexWebExecArgs, codexWebHookCommand, codexWebHookDecision, codexWebHookMain, codexWebReader, codexWebVersionOk, codexWebFeaturesOk, codexWebArgsFrom, codexExecArgs, codexOwnSetupFiles, codexResearchOwnSetupRefusal, codexStoredAuthMode, codexStoredApiKey, parseCodexFeatureNames, readHookLog, tomlString, tomlStringArray };
 })();
+const { probeGrok, runGrokTurn, cancelGrokTurn, prepareGrokHome, chooseGrokModel, grokModelAllowed, GROK_NOT_INSTALLED, GROK_NO_MODEL_MSG, GROK_WINDOWS_MSG, GROK_NO_ANSWER_MSG, GROK_MODEL_MSG, GROK_UNREADABLE_MSG, GROK_IDLE_MS, GROK_TURN_MAX_MS } = (() => { /* inlined from src/grokEngine.ts by build-bridge.mjs; do not edit */
+/**
+ * One Grok chat turn over `grok agent stdio` (ACP JSON-RPC), on the person's own Grok subscription.
+ * The bridge calls these. Facts marked "measured" are from grok 1.0.77 on 2027-01-01
+ * (probe runs b1 and b1b, and the four-turn, picture and probe-disk runs). Anything else is named as a guess.
+ *
+ * The page only ever sees the exported sentences, or "Grok: " plus a path-stripped error.
+ * This file never reads auth.json, and a log line is kinds, ids, counts and times only.
+ */
+const GROK_MIN_VERSION = "1.0.77";
+const GROK_MIN_MODEL_MAJOR = 5;
+const GROK_IDLE_MS = 35 * 60 * 1000;
+const GROK_TURN_MAX_MS = 24 * 60 * 60 * 1000;
+const GROK_KILL_GRACE_MS = 3000;
+const GROK_LINE_MAX = 16 * 1024 * 1024;
+const GROK_MCP_OUTPUT_MAX = 400_000;
+const GROK_NOT_INSTALLED = "Grok is not installed on this computer (the `grok` command was not found). Install Grok Build, run `grok login`, then try again.";
+const GROK_TOO_OLD = "Grok 1.0.77 or newer is needed. Run `grok update`.";
+const GROK_APIKEY_MSG = "Grok is set to use an API key. This bridge runs Grok only on your own Grok subscription. Run `grok login` and sign in with your Grok account.";
+const GROK_NONE_MSG = "Grok is not signed in. Run `grok login` and sign in with your Grok account.";
+const GROK_UNREADABLE_MSG = "Grok did not confirm your subscription sign-in. Wait a minute, then try again. If this keeps happening, run `grok login`.";
+const GROK_NO_MODEL_MSG = "Your Grok account does not have Grok 5 yet. This chat uses Grok from version 5.";
+const GROK_WINDOWS_MSG = "Grok is not available in this chat on Windows yet.";
+const GROK_LIMITS_MSG = "The bridge stopped this turn: Grok did not start with only this chat's tools.";
+const GROK_GUARD_MSG = "The bridge stopped this turn: Grok tried to use a tool this chat does not allow.";
+const GROK_IDLE_MSG = "Grok stopped answering, so the bridge stopped this turn.";
+const GROK_LINE_MSG = "The bridge stopped this turn: Grok sent more than it will read.";
+const GROK_RESUME_MSG = "The Grok session could not be resumed.";
+const GROK_REFUSED_MSG = "Grok refused this request (xAI's own filter). Word it differently, or use another AI.";
+const GROK_PLAN_LIMIT_MSG = "Your Grok plan has reached its limit. Try again later.";
+const GROK_NO_ANSWER_MSG = "Grok gave no answer.";
+const GROK_MODEL_MSG = "Grok did not accept that model or effort.";
+/** `grok models` gets a private `--leader-socket`. The batch 1 probe used that flag and still read the sign-in sentence. */
+const VERSION_MS = 10_000;
+const STEP_MS = 20_000;
+const CANCEL_WAIT_MS = 1000;
+/** A hand-off may run half an hour, so an open tool call waits four times the usual silence. */
+const TOOL_IDLE_FACTOR = 4;
+const MODEL_ID_RE = /^[a-z0-9][a-z0-9.-]{0,62}$/;
+const LABEL_MAX = 60;
+const NAME_MAX = 40;
+const ERROR_MAX = 500;
+const PAIR = ["search_tool", "use_tool"];
+/**
+ * Names copied from the parent. A keep list: a drop list cannot know every secret name.
+ * The eight proxy names are both cases, because tools read either.
+ */
+const GROK_ENV_KEEP = [
+    "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "SHELL", "TERM",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+    "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
+];
+/**
+ * Names this module sets itself, after the keep. Every one of them is named in ~/.grok/docs/user-guide
+ * (05-configuration.md, 14-headless-mode.md, 26-config-reference.md, or 07-mcp-servers.md).
+ * Claude and Cursor source switches are compat.claude.* and compat.cursor.* (MCPS, SKILLS, HOOKS, RULES, AGENTS).
+ */
+const GROK_ENV_SET_FALSE = [
+    "GROK_MANAGED_MCPS_ENABLED",
+    "GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED",
+    "GROK_CLAUDE_MCPS_ENABLED",
+    "GROK_CLAUDE_SKILLS_ENABLED",
+    "GROK_CLAUDE_HOOKS_ENABLED",
+    "GROK_CLAUDE_RULES_ENABLED",
+    "GROK_CLAUDE_AGENTS_ENABLED",
+    "GROK_CURSOR_MCPS_ENABLED",
+    "GROK_CURSOR_SKILLS_ENABLED",
+    "GROK_CURSOR_HOOKS_ENABLED",
+    "GROK_CURSOR_RULES_ENABLED",
+    "GROK_CURSOR_AGENTS_ENABLED",
+];
+/** The two-tool profile of batch 1b. An empty body: the system text goes in session/new `_meta.systemPromptOverride` (way b). */
+const GROK_PROFILE = "---\nname: gilb\ndescription: Isolated gilb agent\ntools: search_tool, use_tool\n---\n\n";
+/**
+ * Two layers. `[permission] deny` stopped Bash, Edit, Write, Grep, WebFetch and WebSearch even when those tools were offered
+ * (measured, G4 way iv). A bare "Read" also denies search_tool (measured, grok 1.0.77: "deny rule on read"), so Read is two
+ * path rules. "Read(/**)" refuses a file read, including use_tool's tool_input_file and file. "Read(~/**)" covers a path
+ * written with a leading ~/. , which grok matches as that spelling and not as the home folder. "Read(**)" would blank a
+ * pathless search, so it is not used. The other six names do not stop search_tool or a gilb tool (measured, one turn with
+ * all six and no Read rule: search_tool answered and a gilb tool ran).
+ * Memory off is the second layer (measured, H2: either flag, or both, left no memory-v2 directory).
+ * Telemetry, trace upload and auto-update are off so a private home does not phone home or rewrite itself.
+ */
+const GROK_CONFIG = `[permission]
+deny = [
+  "Bash",
+  "Read(/**)",
+  "Read(~/**)",
+  "Edit",
+  "Write",
+  "Grep",
+  "WebFetch",
+  "WebSearch",
+]
+
+[memory]
+enabled = false
+
+[memory_v2]
+enabled = false
+
+[features]
+telemetry = false
+
+[telemetry]
+trace_upload = false
+
+[cli]
+auto_update = false
+`;
+const SIGN_SUB = "You are logged in with grok.com.";
+const SIGN_KEY = "You are using XAI_API_KEY.";
+const SIGN_NONE = "You are not authenticated.";
+function isRecord(v) {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+function delay(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+function errno(e) {
+    return isRecord(e) && typeof e.code === "string" ? e.code : "";
+}
+/** An extra keep name that could carry a key is refused, so a caller cannot put an API key back. */
+function extraNameOk(name) {
+    const u = name.toUpperCase();
+    if (u.startsWith("XAI_") || u.startsWith("GROK_"))
+        return false;
+    if (u.includes("KEY") || u.includes("TOKEN") || u.includes("SECRET") || u.includes("AUTH"))
+        return false;
+    return name.length > 0;
+}
+/**
+ * The environment a Grok child gets. Only {@link GROK_ENV_KEEP} is copied, then the Grok switches are set.
+ * `extraKeep` is for a test stand-in's own control names. It cannot add an XAI_ or GROK_ name, or any name that holds KEY, TOKEN, SECRET or AUTH.
+ */
+function grokChildEnv(env, opts) {
+    const win = (opts.platform ?? process.platform) === "win32";
+    const fold = (n) => (win ? n.toUpperCase() : n);
+    const extra = (opts.extraKeep ?? []).filter(extraNameOk);
+    const keep = new Set([...GROK_ENV_KEEP, ...extra].map(fold));
+    const out = {};
+    for (const [k, v] of Object.entries(env)) {
+        if (keep.has(fold(k)) && typeof v === "string")
+            out[k] = v;
+    }
+    out.GROK_HOME = opts.grokHome;
+    out.GROK_AUTH_PATH = opts.authPath;
+    out.GROK_DISABLE_EXPERIMENTS = "1";
+    out.GROK_DISABLE_API_KEY_AUTH = "1";
+    out.GROK_DISABLE_AUTOUPDATER = "1";
+    out.GROK_MEMORY = "0";
+    out.GROK_MAX_MCP_OUTPUT_BYTES = String(GROK_MCP_OUTPUT_MAX);
+    for (const name of GROK_ENV_SET_FALSE)
+        out[name] = "false";
+    return out;
+}
+/**
+ * Where the subscription file lives. The person's GROK_AUTH_PATH, else `<their GROK_HOME>/auth.json`, else `<home>/.grok/auth.json`.
+ * Builds the path only. Never opens the file.
+ */
+function grokAuthPath(env, home) {
+    const own = env.GROK_AUTH_PATH;
+    if (typeof own === "string" && own.trim() !== "")
+        return own;
+    const grokHome = env.GROK_HOME;
+    if (typeof grokHome === "string" && grokHome.trim() !== "")
+        return path.join(grokHome, "auth.json");
+    return path.join(home, ".grok", "auth.json");
+}
+function writeIfChanged(file, body) {
+    let current = "";
+    try {
+        current = fs.readFileSync(file, "utf8");
+    }
+    catch (e) {
+        if (errno(e) !== "ENOENT")
+            throw e;
+    }
+    if (current === body)
+        return;
+    const tmp = `${file}.tmp-${crypto.randomBytes(4).toString("hex")}`;
+    fs.writeFileSync(tmp, body, { mode: 0o600 });
+    fs.renameSync(tmp, file);
+}
+/**
+ * Makes the private Grok home (mode 0700). A link is refused, and so is a folder owned by someone else.
+ * Writes `gilb.md` and `config.toml` through a temp file, and only when the bytes differ.
+ */
+function prepareGrokHome(dir) {
+    try {
+        if (fs.existsSync(dir) || fs.lstatSync(dir, { throwIfNoEntry: false })) {
+            const st = fs.lstatSync(dir);
+            if (st.isSymbolicLink())
+                return { ok: false, reason: "link" };
+            if (!st.isDirectory())
+                return { ok: false, reason: "not-folder" };
+            const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+            if (uid !== undefined && st.uid !== uid)
+                return { ok: false, reason: "owner" };
+        }
+    }
+    catch (e) {
+        if (errno(e) !== "ENOENT")
+            return { ok: false, reason: "failed" };
+    }
+    try {
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const st = fs.lstatSync(dir);
+        if (st.isSymbolicLink())
+            return { ok: false, reason: "link" };
+        if (!st.isDirectory())
+            return { ok: false, reason: "not-folder" };
+        const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+        if (uid !== undefined && st.uid !== uid)
+            return { ok: false, reason: "owner" };
+        fs.chmodSync(dir, 0o700);
+        writeIfChanged(path.join(dir, "gilb.md"), GROK_PROFILE);
+        writeIfChanged(path.join(dir, "config.toml"), GROK_CONFIG);
+        return { ok: true, profilePath: path.join(dir, "gilb.md") };
+    }
+    catch {
+        // mkdir, chmod or rename failed. The reason is a code, not a page sentence; the bridge maps it later.
+        return { ok: false, reason: "failed" };
+    }
+}
+class GrokCallError extends Error {
+    kind;
+    code;
+    data;
+    constructor(message, kind, code, data) {
+        super(message);
+        this.name = "GrokCallError";
+        this.kind = kind;
+        if (code !== undefined)
+            this.code = code;
+        if (data !== undefined)
+            this.data = data;
+    }
+}
+/**
+ * JSON-RPC 2.0 over stdio, one JSON object per line. Every line this side writes carries `"jsonrpc":"2.0"` (measured: Grok sends it too).
+ * One StringDecoder per stream, so a character cut by a chunk boundary stays one character.
+ */
+class GrokRpc {
+    child;
+    buf = "";
+    errBuf = "";
+    nextId = 1;
+    pending = new Map();
+    note = () => { };
+    asked = () => { };
+    onActivity = () => { };
+    onLineTooLong = () => { };
+    outDec = new StringDecoder("utf8");
+    errDec = new StringDecoder("utf8");
+    tooLong = false;
+    exited = false;
+    spawnCode = "";
+    constructor(child) {
+        this.child = child;
+        child.on("close", () => {
+            this.exited = true;
+            const rest = this.outDec.end();
+            if (rest)
+                this.pushOut(rest);
+            const errRest = this.errDec.end();
+            if (errRest)
+                this.pushErr(errRest);
+            this.failAll(new GrokCallError("exited", "exit"));
+        });
+        child.stderr?.on("data", (d) => {
+            this.pushErr(typeof d === "string" ? d : this.errDec.write(d));
+        });
+        child.stdout?.on("data", (d) => {
+            this.pushOut(typeof d === "string" ? d : this.outDec.write(d));
+        });
+        child.stdin?.on("error", () => {
+            // The child has already closed the pipe. Writing would throw; there is nothing to recover.
+        });
+        child.on("error", (e) => {
+            this.spawnCode = errno(e);
+            this.exited = true;
+            // The Node message names the command path. Callers map ENOENT to the installed sentence.
+            this.failAll(new GrokCallError(this.spawnCode === "ENOENT" ? "ENOENT" : "exited", "exit"));
+        });
+    }
+    onNotification(fn) { this.note = fn; }
+    onServerRequest(fn) { this.asked = fn; }
+    /** A complete line arrived. The idle clock uses this. */
+    setActivity(fn) { this.onActivity = fn; }
+    setLineTooLong(fn) { this.onLineTooLong = fn; }
+    lineTooLong() { return this.tooLong; }
+    hasExited() { return this.exited; }
+    /** `ENOENT` when the command was not found. Empty otherwise. */
+    spawnError() { return this.spawnCode; }
+    failAll(err) {
+        for (const p of this.pending.values()) {
+            clearTimeout(p.timer);
+            p.reject(err);
+        }
+        this.pending.clear();
+    }
+    pushOut(text) {
+        if (this.tooLong)
+            return;
+        this.buf += text;
+        this.drain();
+    }
+    pushErr(text) {
+        if (this.tooLong)
+            return;
+        this.errBuf += text;
+        let i = this.errBuf.indexOf("\n");
+        while (i >= 0) {
+            if (i > GROK_LINE_MAX) {
+                this.noteTooLong();
+                return;
+            }
+            this.errBuf = this.errBuf.slice(i + 1);
+            this.onActivity();
+            i = this.errBuf.indexOf("\n");
+        }
+        if (this.errBuf.length > GROK_LINE_MAX)
+            this.noteTooLong();
+    }
+    noteTooLong() {
+        if (this.tooLong)
+            return;
+        this.tooLong = true;
+        this.buf = "";
+        this.errBuf = "";
+        this.failAll(new GrokCallError("line too long", "line"));
+        this.onLineTooLong();
+    }
+    request(method, params, timeoutMs) {
+        if (this.exited) {
+            return Promise.reject(new GrokCallError(this.spawnCode === "ENOENT" ? "ENOENT" : "exited", "exit"));
+        }
+        const id = this.nextId++;
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.pending.delete(id);
+                reject(new GrokCallError("timed out", "timeout"));
+            }, timeoutMs);
+            this.pending.set(id, { resolve, reject, timer });
+            this.write({ jsonrpc: "2.0", id, method, params });
+        });
+    }
+    notify(method, params) {
+        this.write({ jsonrpc: "2.0", method, params });
+    }
+    respond(id, result) {
+        this.write({ jsonrpc: "2.0", id, result });
+    }
+    respondError(id, code, message) {
+        this.write({ jsonrpc: "2.0", id, error: { code, message } });
+    }
+    write(obj) {
+        try {
+            this.child.stdin?.write(`${JSON.stringify(obj)}\n`);
+        }
+        catch {
+            // The pipe is already closed. The pending request fails when the child closes.
+        }
+    }
+    drain() {
+        if (this.tooLong)
+            return;
+        let i = this.buf.indexOf("\n");
+        while (i >= 0) {
+            if (i > GROK_LINE_MAX) {
+                this.noteTooLong();
+                return;
+            }
+            const raw = this.buf.slice(0, i);
+            this.buf = this.buf.slice(i + 1);
+            this.onActivity();
+            i = this.buf.indexOf("\n");
+            const line = raw.trim();
+            if (!line)
+                continue;
+            let parsed;
+            try {
+                parsed = JSON.parse(line);
+            }
+            catch {
+                // Not a JSON message. The idle clock already moved for this line.
+                continue;
+            }
+            const msg = isRecord(parsed) ? parsed : null;
+            if (!msg)
+                continue;
+            const method = typeof msg.method === "string" ? msg.method : "";
+            if (method && msg.id !== undefined) {
+                this.asked(method, msg.id, isRecord(msg.params) ? msg.params : {});
+                continue;
+            }
+            if (msg.id !== undefined && !method) {
+                const id = typeof msg.id === "number" ? msg.id : Number(msg.id);
+                const p = Number.isInteger(id) ? this.pending.get(id) : undefined;
+                if (!p)
+                    continue;
+                clearTimeout(p.timer);
+                this.pending.delete(id);
+                if (msg.error !== undefined) {
+                    const err = isRecord(msg.error) ? msg.error : {};
+                    const message = typeof err.message === "string" && err.message.trim() ? err.message : "the request failed";
+                    const code = typeof err.code === "number" ? err.code : undefined;
+                    if (code === undefined)
+                        p.reject(new GrokCallError(message, "rpc"));
+                    else if (err.data === undefined)
+                        p.reject(new GrokCallError(message, "rpc", code));
+                    else
+                        p.reject(new GrokCallError(message, "rpc", code, err.data));
+                }
+                else {
+                    p.resolve(msg.result);
+                }
+            }
+            else if (method) {
+                this.note(method, isRecord(msg.params) ? msg.params : {});
+            }
+        }
+        if (this.buf.length > GROK_LINE_MAX)
+            this.noteTooLong();
+    }
+}
+/** The first line of `grok models`. Only the three measured sentences count; anything else is unknown. */
+function grokSignIn(text) {
+    const line = text.split(/\r?\n/).map((s) => s.trim()).find((s) => s !== "") ?? "";
+    if (line === SIGN_SUB)
+        return "subscription";
+    if (line === SIGN_KEY)
+        return "apiKey";
+    if (line === SIGN_NONE)
+        return "none";
+    return "unknown";
+}
+function optionId(v) {
+    if (!isRecord(v))
+        return "";
+    const id = v.value ?? v.id;
+    return typeof id === "string" ? id : "";
+}
+function optionLabel(v) {
+    if (!isRecord(v))
+        return "";
+    const label = v.name ?? v.label;
+    return typeof label === "string" ? label : "";
+}
+function configEfforts(options) {
+    const effortOpt = options.find((o) => isRecord(o) && o.id === "reasoning_effort");
+    const efforts = [];
+    if (isRecord(effortOpt) && Array.isArray(effortOpt.options)) {
+        for (const item of effortOpt.options) {
+            const id = optionId(item);
+            if (MODEL_ID_RE.test(id) && !efforts.includes(id))
+                efforts.push(id);
+        }
+    }
+    return efforts;
+}
+function modelMeta(root, id) {
+    const models = isRecord(root.models) && Array.isArray(root.models.availableModels) ? root.models.availableModels : [];
+    for (const item of models) {
+        if (isRecord(item) && item.modelId === id && isRecord(item._meta))
+            return item._meta;
+    }
+    return null;
+}
+/**
+ * Efforts for one model. `models.availableModels[]._meta.reasoningEfforts[].id` is per model
+ * (measured on grok 1.0.77, 2027-01-01, b1/out/G3.jsonl: grok-4.5 has high, medium, low; the others there also have xhigh).
+ * `supportsReasoningEffort: false` means this model has no effort, so the shared list is not used.
+ * A model with no list of its own, that does not say that, gets the `configOptions` list.
+ */
+function effortsFor(meta, fallback) {
+    if (!meta)
+        return [...fallback];
+    if (meta.supportsReasoningEffort === false)
+        return [];
+    if (!Array.isArray(meta.reasoningEfforts))
+        return [...fallback];
+    const efforts = [];
+    for (const item of meta.reasoningEfforts) {
+        const id = isRecord(item) && typeof item.id === "string" ? item.id : "";
+        if (MODEL_ID_RE.test(id) && !efforts.includes(id))
+            efforts.push(id);
+    }
+    return efforts.length > 0 ? efforts : [...fallback];
+}
+function contextTokensOf(meta) {
+    const n = meta?.totalContextTokens;
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > Number.MAX_SAFE_INTEGER)
+        return undefined;
+    return n;
+}
+/**
+ * Models from `session/new` `configOptions` (id "model"), with each model's own efforts and context from `models.availableModels`.
+ * A model id that is not a short token, or a label longer than 60 characters, is left out. null when the model select is missing.
+ */
+function parseGrokModels(result) {
+    const root = isRecord(result) ? result : null;
+    const options = root && Array.isArray(root.configOptions) ? root.configOptions : null;
+    if (!options || !root)
+        return null;
+    const modelOpt = options.find((o) => isRecord(o) && o.id === "model");
+    if (!isRecord(modelOpt) || !Array.isArray(modelOpt.options))
+        return null;
+    const fallback = configEfforts(options);
+    const current = typeof modelOpt.currentValue === "string" ? modelOpt.currentValue : "";
+    const models = [];
+    for (const item of modelOpt.options) {
+        const id = optionId(item);
+        if (!MODEL_ID_RE.test(id))
+            continue;
+        const label = optionLabel(item);
+        if (label.length > LABEL_MAX)
+            continue;
+        const meta = modelMeta(root, id);
+        const row = { id, label: label || id, default: id === current, efforts: effortsFor(meta, fallback) };
+        const context = contextTokensOf(meta);
+        if (context !== undefined)
+            row.contextTokens = context;
+        models.push(row);
+    }
+    return models;
+}
+/** The allowed model marked default, else the first allowed model. null when none of them is allowed. */
+function chooseGrokModel(models, opts) {
+    if (!models)
+        return null;
+    const allowed = models.filter((m) => grokModelAllowed(m.id, opts));
+    return allowed.find((m) => m.default)?.id ?? allowed[0]?.id ?? null;
+}
+/** True for `grok-<major>` with major >= 5. `anyModel` (tests, and a measured run on 4.7) allows any grok id that matches the token rule. */
+function grokModelAllowed(id, opts) {
+    if (!MODEL_ID_RE.test(id) || !id.startsWith("grok-"))
+        return false;
+    if (opts.anyModel)
+        return true;
+    const major = /^grok-(\d+)/.exec(id);
+    if (!major)
+        return false;
+    return Number(major[1]) >= GROK_MIN_MODEL_MAJOR;
+}
+function metaToolName(update) {
+    const meta = isRecord(update._meta) ? update._meta : null;
+    const tool = meta && isRecord(meta["x.ai/tool"]) ? meta["x.ai/tool"] : null;
+    return tool && typeof tool.name === "string" ? tool.name : "";
+}
+function calledName(update) {
+    const raw = isRecord(update.rawInput) ? update.rawInput : null;
+    if (raw && typeof raw.tool_name === "string" && raw.tool_name)
+        return raw.tool_name;
+    const title = typeof update.title === "string" ? update.title : "";
+    if (title && title !== "use_tool" && title !== "search_tool")
+        return title;
+    return "";
+}
+/** use_tool is the meta name, the title, or a rawInput.tool_name. A built-in title alone is not one. */
+function isUseTool(update) {
+    const meta = metaToolName(update);
+    const title = typeof update.title === "string" ? update.title : "";
+    const raw = isRecord(update.rawInput) ? update.rawInput : null;
+    if (meta === "use_tool" || title === "use_tool")
+        return true;
+    return Boolean(raw && typeof raw.tool_name === "string" && raw.tool_name);
+}
+function statusIs(update, name) {
+    return typeof update.status === "string" && update.status.toLowerCase() === name;
+}
+/** A foreign use_tool is still allowed until Grok reports it completed. `failed` is Grok's own refusal, not a completed call. */
+function completed(update) {
+    return statusIs(update, "completed");
+}
+/** A call that completed or failed is finished, so it no longer holds the silence limit open. */
+function toolOver(update) {
+    return statusIs(update, "completed") || statusIs(update, "failed");
+}
+function hasOwn(row, key) {
+    return Object.prototype.hasOwnProperty.call(row, key);
+}
+/**
+ * A `tool_call` or `tool_call_update`. Allowed: search_tool; use_tool of a `gilb__` tool; use_tool of any other name
+ * only while it has not completed (measured: Grok itself then fails it with "is not a valid MCP tool name"); an update
+ * with no name whose toolCallId was already allowed. `allowedIds` is that set for this turn. One update does not carry the history.
+ * A use_tool whose rawInput itself has `tool_input_file` or `file` is refused at once, completed or not, and whatever name it carries.
+ */
+function grokToolAllowed(update, allowedIds) {
+    const row = isRecord(update) ? update : null;
+    if (!row)
+        return { ok: false, id: null, name: "tool" };
+    const id = typeof row.toolCallId === "string" && row.toolCallId ? row.toolCallId : null;
+    const meta = metaToolName(row);
+    const title = typeof row.title === "string" ? row.title : "";
+    const called = calledName(row);
+    const use = isUseTool(row);
+    const raw = isRecord(row.rawInput) ? row.rawInput : null;
+    if (use && raw && (hasOwn(raw, "tool_input_file") || hasOwn(raw, "file"))) {
+        return { ok: false, id, name: (called || "use_tool").slice(0, NAME_MAX) };
+    }
+    const search = meta === "search_tool" || title === "search_tool" || called === "search_tool";
+    if (search)
+        return { ok: true, id };
+    if (use && called.startsWith("gilb__"))
+        return { ok: true, id };
+    if (use && called && !called.startsWith("gilb__")) {
+        if (!completed(row))
+            return { ok: true, id };
+        return { ok: false, id, name: called.slice(0, NAME_MAX) };
+    }
+    if (!meta && !title && !called && id && allowedIds?.has(id))
+        return { ok: true, id };
+    const shown = (called || title || meta || "tool").slice(0, NAME_MAX);
+    return { ok: false, id, name: shown };
+}
+/**
+ * Tool names in this session's `tool_definitions.json`, or null when that file is not under `<grokHome>/sessions`.
+ * Measured on grok 1.0.77, 2027-01-01 (b2/when.json): absent after `session/new` and before any prompt, at once and
+ * one second later. `session/resume` of that same never-prompted session is also absent. A finished turn leaves
+ * the file (batch 1b homes, and the b2 real run: search_tool and use_tool). Resume of that prompted session found
+ * exactly those two names before the next prompt. A version that never writes the file is handled by the caller.
+ * The walk does not follow a link.
+ */
+function grokToolsOfSession(grokHome, sessionId) {
+    if (!sessionId || sessionId.includes("/") || sessionId.includes("\\") || sessionId === "." || sessionId === "..")
+        return null;
+    const root = path.join(grokHome, "sessions");
+    let rootStat;
+    try {
+        rootStat = fs.lstatSync(root);
+    }
+    catch (e) {
+        if (errno(e) === "ENOENT")
+            return null;
+        return null;
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory())
+        return null;
+    const stack = [root];
+    let seen = 0;
+    while (stack.length) {
+        const dir = stack.pop();
+        if (!dir)
+            break;
+        let entries;
+        try {
+            entries = fs.readdirSync(dir, { withFileTypes: true });
+        }
+        catch {
+            continue;
+        }
+        for (const ent of entries) {
+            if (++seen > 4000)
+                return null;
+            if (ent.isSymbolicLink())
+                continue;
+            const full = path.join(dir, ent.name);
+            if (ent.isDirectory()) {
+                if (ent.name === sessionId) {
+                    const file = path.join(full, "tool_definitions.json");
+                    try {
+                        if (fs.lstatSync(file).isSymbolicLink())
+                            return null;
+                        const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+                        if (!Array.isArray(parsed))
+                            return [];
+                        const names = [];
+                        for (const item of parsed) {
+                            const fn = isRecord(item) && isRecord(item.function) ? item.function : null;
+                            const name = fn && typeof fn.name === "string" ? fn.name : "";
+                            if (name)
+                                names.push(name);
+                        }
+                        return names;
+                    }
+                    catch (e) {
+                        if (errno(e) === "ENOENT")
+                            return null;
+                        return [];
+                    }
+                }
+                stack.push(full);
+            }
+        }
+    }
+    return null;
+}
+/**
+ * Removes the folder this session left under `<grokHome>/sessions`. A link is left where it is, and the walk does not follow one.
+ * Used after a probe, which makes a session and then has no further use for it.
+ */
+function removeGrokSession(grokHome, sessionId) {
+    if (!sessionId || sessionId.includes("/") || sessionId.includes("\\") || sessionId === "." || sessionId === "..")
+        return;
+    const root = path.join(grokHome, "sessions");
+    let rootStat;
+    try {
+        rootStat = fs.lstatSync(root);
+    }
+    catch {
+        return;
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory())
+        return;
+    const stack = [root];
+    let seen = 0;
+    while (stack.length) {
+        const dir = stack.pop();
+        if (!dir)
+            break;
+        let entries;
+        try {
+            entries = fs.readdirSync(dir, { withFileTypes: true });
+        }
+        catch {
+            continue;
+        }
+        for (const ent of entries) {
+            if (++seen > 4000)
+                return;
+            const full = path.join(dir, ent.name);
+            if (ent.isSymbolicLink())
+                continue;
+            if (!ent.isDirectory())
+                continue;
+            if (ent.name === sessionId) {
+                try {
+                    if (!fs.lstatSync(full).isSymbolicLink())
+                        fs.rmSync(full, { recursive: true, force: true });
+                }
+                catch {
+                    // The probe still answers. A folder left behind is not a failed hello.
+                }
+                return;
+            }
+            stack.push(full);
+        }
+    }
+}
+function samePair(names) {
+    if (names.length !== PAIR.length)
+        return false;
+    const set = new Set(names);
+    return PAIR.every((n) => set.has(n));
+}
+/** `grok 1.0.77 (hash) [stable]` → `1.0.77`. null when no x.y.z is there. */
+function grokVersionOf(text) {
+    const m = /(\d+\.\d+\.\d+)/.exec(text);
+    return m ? m[1] ?? null : null;
+}
+function grokVersionAtLeast(version, min = GROK_MIN_VERSION) {
+    const parse = (s) => s.split(".").map((part) => (/^\d+$/.test(part) ? Number(part) : Number.NaN));
+    const a = parse(version);
+    const b = parse(min);
+    if (a.length < 3 || b.length < 3 || a.some((n) => !Number.isInteger(n)) || b.some((n) => !Number.isInteger(n)))
+        return false;
+    for (let i = 0; i < 3; i++) {
+        const av = a[i] ?? 0;
+        const bv = b[i] ?? 0;
+        if (av > bv)
+            return true;
+        if (av < bv)
+            return false;
+    }
+    return true;
+}
+function countOf(v) {
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > Number.MAX_SAFE_INTEGER)
+        return undefined;
+    return v;
+}
+function usageOf(result) {
+    const meta = isRecord(result) && isRecord(result._meta) ? result._meta : null;
+    if (!meta)
+        return undefined;
+    const raw = isRecord(meta.usage) ? meta.usage : null;
+    const usage = {};
+    let any = false;
+    if (raw) {
+        const inputTokens = countOf(raw.inputTokens);
+        const outputTokens = countOf(raw.outputTokens);
+        const cachedReadTokens = countOf(raw.cachedReadTokens);
+        const reasoningTokens = countOf(raw.reasoningTokens);
+        const modelCalls = countOf(raw.modelCalls);
+        if (inputTokens !== undefined) {
+            usage.inputTokens = inputTokens;
+            any = true;
+        }
+        if (outputTokens !== undefined) {
+            usage.outputTokens = outputTokens;
+            any = true;
+        }
+        if (cachedReadTokens !== undefined) {
+            usage.cachedReadTokens = cachedReadTokens;
+            any = true;
+        }
+        if (reasoningTokens !== undefined) {
+            usage.reasoningTokens = reasoningTokens;
+            any = true;
+        }
+        if (modelCalls !== undefined) {
+            usage.modelCalls = modelCalls;
+            any = true;
+        }
+    }
+    const totalTokens = countOf(meta.totalTokens);
+    if (totalTokens !== undefined) {
+        usage.totalTokens = totalTokens;
+        any = true;
+    }
+    return any ? usage : undefined;
+}
+function chunkText(update) {
+    const content = update.content;
+    if (typeof content === "string")
+        return content;
+    if (isRecord(content) && typeof content.text === "string")
+        return content.text;
+    if (Array.isArray(content)) {
+        let out = "";
+        for (const part of content) {
+            if (isRecord(part) && typeof part.text === "string")
+                out += part.text;
+        }
+        return out;
+    }
+    return "";
+}
+function currentOf(result, id) {
+    const options = isRecord(result) && Array.isArray(result.configOptions) ? result.configOptions : [];
+    const opt = options.find((o) => isRecord(o) && o.id === id);
+    return isRecord(opt) && typeof opt.currentValue === "string" ? opt.currentValue : "";
+}
+function headerList(headers) {
+    if (!headers)
+        return [];
+    if (Array.isArray(headers)) {
+        const out = [];
+        for (const item of headers) {
+            if (item && typeof item.name === "string" && typeof item.value === "string")
+                out.push({ name: item.name, value: item.value });
+        }
+        return out;
+    }
+    const out = [];
+    for (const [name, value] of Object.entries(headers)) {
+        if (typeof value === "string")
+            out.push({ name, value });
+    }
+    return out;
+}
+function gilbServer(gilb) {
+    // grok 1.0.77 answers -32602 when an http server omits headers (untagged enum McpServer). An empty list is accepted (measured 2027-01-01, b3/diag-mcp).
+    return { type: "http", name: "gilb", url: gilb.url, headers: headerList(gilb.headers) };
+}
+const CLIENT = {
+    protocolVersion: 1,
+    clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+    clientInfo: { name: "gilb", title: "Gilb", version: "0" },
+};
+function agentArgv(launch, profilePath) {
+    const prefix = launch.prefix ? [...launch.prefix] : [];
+    const args = [...prefix, "agent", "--no-leader", "--always-approve"];
+    if (profilePath)
+        args.push("--agent-profile", profilePath);
+    args.push("stdio");
+    return args;
+}
+function spawnGrok(command, args, cwd, env, platform) {
+    return spawn(command, args, {
+        cwd,
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        // Its own process group, so SIGTERM reaches what Grok started. Windows has no group kill here; the turn is refused before spawn.
+        ...(platform === "win32" ? {} : { detached: true }),
+    });
+}
+async function killGroup(pid, platform) {
+    if (pid === undefined)
+        return;
+    const gone = () => {
+        try {
+            process.kill(platform === "win32" ? pid : -pid, 0);
+            return false;
+        }
+        catch (e) {
+            return errno(e) === "ESRCH";
+        }
+    };
+    const signal = (sig) => {
+        try {
+            process.kill(platform === "win32" ? pid : -pid, sig);
+        }
+        catch {
+            // Already gone, or not a group we may signal.
+        }
+    };
+    if (gone())
+        return;
+    signal("SIGTERM");
+    const until = Date.now() + GROK_KILL_GRACE_MS;
+    while (!gone() && Date.now() < until)
+        await delay(25);
+    if (gone())
+        return;
+    signal("SIGKILL");
+    const hard = Date.now() + 3000;
+    while (!gone() && Date.now() < hard)
+        await delay(25);
+}
+function pageError(noPaths, message) {
+    const text = `Grok: ${noPaths(message)}`;
+    return text.length > ERROR_MAX ? text.slice(0, ERROR_MAX) : text;
+}
+function dataMessage(data) {
+    if (typeof data === "string")
+        return data;
+    if (isRecord(data) && typeof data.message === "string")
+        return data.message;
+    return "";
+}
+function httpStatus(data) {
+    if (!isRecord(data))
+        return null;
+    const n = data.http_status ?? data.status;
+    return typeof n === "number" ? n : null;
+}
+function isRefused(message, data) {
+    const blob = `${message}\n${dataMessage(data)}`;
+    if (httpStatus(data) === 403 && /permission-denied/i.test(blob))
+        return true;
+    return /permission-denied/i.test(blob) && /\b403\b/.test(blob);
+}
+function isPlanLimit(message, data) {
+    const status = httpStatus(data);
+    if (status === 429 || status === 402)
+        return true;
+    const blob = `${message}\n${dataMessage(data)}`;
+    if (/\b429\b/.test(blob) || /\b402\b/.test(blob))
+        return true;
+    return /rate limit/i.test(blob) || /usage limit/i.test(blob);
+}
+function authKind(init) {
+    const root = isRecord(init) ? init : null;
+    const meta = root && isRecord(root._meta) ? root._meta : null;
+    const def = meta && typeof meta.defaultAuthMethodId === "string" ? meta.defaultAuthMethodId : "";
+    if (/api[_-]?key/i.test(def))
+        return "apiKey";
+    const methods = root && Array.isArray(root.authMethods) ? root.authMethods : [];
+    const ids = methods.map((m) => (isRecord(m) && typeof m.id === "string" ? m.id : ""));
+    if (ids.includes("cached_token") && def === "cached_token")
+        return "ok";
+    return "none";
+}
+function agentVersion(init) {
+    const meta = isRecord(init) && isRecord(init._meta) ? init._meta : null;
+    const v = meta && typeof meta.agentVersion === "string" ? meta.agentVersion : "";
+    return grokVersionOf(v);
+}
+function runOnce(command, args, cwd, env, timeoutMs, platform, onChild) {
+    return new Promise((resolve) => {
+        let child;
+        try {
+            child = spawnGrok(command, args, cwd, env, platform);
+        }
+        catch (e) {
+            resolve({ code: null, stdout: "", stderr: "", timedOut: false, missing: errno(e) === "ENOENT" });
+            return;
+        }
+        onChild?.(child);
+        let stdout = "";
+        let stderr = "";
+        let timedOut = false;
+        const take = (into, chunk) => (into + (typeof chunk === "string" ? chunk : chunk.toString("utf8"))).slice(-64_000);
+        child.stdout?.on("data", (d) => { stdout = take(stdout, d); });
+        child.stderr?.on("data", (d) => { stderr = take(stderr, d); });
+        child.on("error", (e) => {
+            resolve({ code: null, stdout, stderr, timedOut: false, missing: errno(e) === "ENOENT" });
+        });
+        const timer = setTimeout(() => {
+            timedOut = true;
+            void killGroup(child.pid, platform);
+        }, timeoutMs);
+        child.on("close", (code) => {
+            clearTimeout(timer);
+            resolve({ code, stdout, stderr, timedOut, missing: false });
+        });
+    });
+}
+function blankProbe(signIn) {
+    return { installed: false, version: null, supported: false, signIn, models: null };
+}
+function isolatedEnv(env, grokHome, platform, extraKeep) {
+    const authPath = grokAuthPath(env, env.HOME || os.homedir());
+    if (extraKeep)
+        return grokChildEnv(env, { grokHome, authPath, platform, extraKeep });
+    return grokChildEnv(env, { grokHome, authPath, platform });
+}
+/**
+ * Status only. `grok --version` (10 s), `grok models` in the isolated env (20 s), then one child:
+ * initialize (20 s) and session/new with no MCP server (20 s). No prompt, so it does not spend a model call.
+ * `failed` is set only when a limit ran out or the child died, and that does not change the sign-in already read.
+ */
+async function probeGrok(input) {
+    const platform = input.platform ?? process.platform;
+    const log = input.log ?? (() => { });
+    if (platform === "win32")
+        return { ...blankProbe("unknown"), reason: GROK_WINDOWS_MSG };
+    const env = isolatedEnv(input.env, input.grokHome, platform, input.extraKeep);
+    const prefix = input.launch.prefix ? [...input.launch.prefix] : [];
+    const versionRun = await runOnce(input.launch.command, [...prefix, "--version"], input.cwd, env, VERSION_MS, platform, input.onChild);
+    if (versionRun.missing)
+        return { ...blankProbe("unknown"), reason: GROK_NOT_INSTALLED };
+    if (versionRun.timedOut)
+        return { ...blankProbe("unknown"), installed: true, failed: true };
+    const version = grokVersionOf(`${versionRun.stdout}\n${versionRun.stderr}`);
+    if (!version)
+        return { ...blankProbe("unknown"), installed: true, reason: GROK_TOO_OLD };
+    const supported = grokVersionAtLeast(version);
+    if (!supported)
+        return { installed: true, version, supported: false, signIn: "unknown", models: null, reason: GROK_TOO_OLD };
+    const modelsRun = await runOnce(input.launch.command, [...prefix, "models", "--leader-socket", path.join(input.grokHome, "leader.sock")], input.cwd, env, STEP_MS, platform, input.onChild);
+    if (modelsRun.timedOut || modelsRun.missing) {
+        return { installed: true, version, supported, signIn: "unknown", models: null, failed: true };
+    }
+    const signIn = grokSignIn(`${modelsRun.stdout}\n${modelsRun.stderr}`);
+    if (signIn === "apiKey")
+        return { installed: true, version, supported, signIn, models: null, reason: GROK_APIKEY_MSG };
+    if (signIn === "none")
+        return { installed: true, version, supported, signIn, models: null, reason: GROK_NONE_MSG };
+    if (signIn === "unknown")
+        return { installed: true, version, supported, signIn, models: null, reason: GROK_UNREADABLE_MSG };
+    let child;
+    try {
+        child = spawnGrok(input.launch.command, agentArgv(input.launch, null), input.cwd, env, platform);
+    }
+    catch (e) {
+        if (errno(e) === "ENOENT")
+            return { installed: false, version, supported, signIn, models: null, reason: GROK_NOT_INSTALLED };
+        return { installed: true, version, supported, signIn, models: null, failed: true };
+    }
+    input.onChild?.(child);
+    const rpc = new GrokRpc(child);
+    let failed = false;
+    let probeSession = "";
+    try {
+        const init = await rpc.request("initialize", CLIENT, STEP_MS);
+        const created = await rpc.request("session/new", { cwd: input.cwd, mcpServers: [] }, STEP_MS);
+        const createdRow = isRecord(created) ? created : {};
+        probeSession = typeof createdRow.sessionId === "string" ? createdRow.sessionId : "";
+        const parsed = parseGrokModels(created);
+        const anyModel = input.anyModel === true;
+        const models = parsed ? parsed.filter((m) => grokModelAllowed(m.id, { anyModel })) : null;
+        log(`grok probe version=${version} models=${models ? models.length : 0} init=${agentVersion(init) ?? "none"}`);
+        if (!models || models.length === 0) {
+            return { installed: true, version, supported, signIn, models: models ?? [], reason: GROK_NO_MODEL_MSG };
+        }
+        return { installed: true, version, supported, signIn, models };
+    }
+    catch (e) {
+        failed = true;
+        const kind = e instanceof GrokCallError ? e.kind : "exit";
+        log(`grok probe failed kind=${kind}`);
+        if (kind === "timeout" || kind === "exit" || kind === "line") {
+            return { installed: true, version, supported, signIn, models: null, failed: true };
+        }
+        return { installed: true, version, supported, signIn, models: null, reason: GROK_UNREADABLE_MSG };
+    }
+    finally {
+        if (probeSession)
+            removeGrokSession(input.grokHome, probeSession);
+        if (!rpc.hasExited())
+            await killGroup(child.pid, platform);
+        else if (failed)
+            await killGroup(child.pid, platform);
+    }
+}
+function permissionChoice(params, allow) {
+    const options = Array.isArray(params.options) ? params.options : [];
+    const want = allow ? /allow-once|allow_once/i : /reject-once|reject_once/i;
+    const found = options.find((o) => isRecord(o) && want.test(`${typeof o.optionId === "string" ? o.optionId : ""} ${typeof o.kind === "string" ? o.kind : ""}`));
+    const optionId = isRecord(found) && typeof found.optionId === "string" ? found.optionId : (allow ? "allow-once" : "reject-once");
+    return { outcome: { outcome: "selected", optionId } };
+}
+/**
+ * stopReason `end_turn` and `cancelled` were measured. `max_tokens`, `max_turn_requests` and `refusal` were not
+ * seen on grok 1.0.77, 2027-01-01. HTTP 403 permission-denied was measured. HTTP 429 and 402 were not.
+ */
+function textOfStop(stop, after, before) {
+    const answer = after.trim() || before.trim();
+    if (stop === "end_turn")
+        return answer ? { answer } : { error: GROK_NO_ANSWER_MSG };
+    if (stop === "cancelled")
+        return { error: GROK_NO_ANSWER_MSG };
+    if (stop === "refusal")
+        return { error: GROK_REFUSED_MSG };
+    if (stop === "max_tokens" || stop === "max_turn_requests")
+        return answer ? { answer } : { error: GROK_NO_ANSWER_MSG };
+    return { error: GROK_NO_ANSWER_MSG };
+}
+/**
+ * One chat turn. Resolves; it does not reject. The child is always stopped before this returns.
+ */
+async function runGrokTurn(input) {
+    const platform = input.platform ?? process.platform;
+    const empty = (error, extra = {}) => ({ sessionId: "", model: "", error, ...extra });
+    if (platform === "win32")
+        return empty(GROK_WINDOWS_MSG);
+    const env = isolatedEnv(input.env, input.grokHome, platform, input.extraKeep);
+    let child;
+    try {
+        child = spawnGrok(input.launch.command, agentArgv(input.launch, input.profilePath), input.cwd, env, platform);
+    }
+    catch (e) {
+        if (errno(e) === "ENOENT")
+            return empty(GROK_NOT_INSTALLED);
+        return empty(pageError(input.noPaths, e instanceof Error ? e.message : "could not start"));
+    }
+    input.onChild(child);
+    const rpc = new GrokRpc(child);
+    let sessionId = null;
+    let cancelled = false;
+    const handle = {
+        sessionId: null,
+        pid: child.pid ?? null,
+        cancel: () => { cancelled = true; },
+    };
+    if (input.hold)
+        input.hold.current = handle;
+    const started = Date.now();
+    let lastLine = started;
+    rpc.setActivity(() => { lastLine = Date.now(); });
+    let lineTooLong = false;
+    rpc.setLineTooLong(() => { lineTooLong = true; });
+    const allowedIds = new Set();
+    const openTools = new Set();
+    let before = "";
+    let after = "";
+    let lastText = "";
+    let sawTool = false;
+    let toolsCheckedLater = false;
+    let toolsMissingLogged = false;
+    let expectFileLater = false;
+    // A box, so a value set from the notification callback is still visible after an await.
+    const guard = { current: null };
+    const noteTools = (names, model) => {
+        input.onStatus({ tools: names, model });
+    };
+    const guardUpdate = (update) => {
+        const kind = update.sessionUpdate;
+        if (kind === "agent_message_chunk") {
+            const text = chunkText(update);
+            if (sawTool)
+                after += text;
+            else
+                before += text;
+            return;
+        }
+        if (kind === "agent_thought_chunk")
+            return;
+        if (kind !== "tool_call" && kind !== "tool_call_update")
+            return;
+        const segment = (sawTool ? after : before).trim();
+        if (segment)
+            lastText = segment;
+        sawTool = true;
+        after = "";
+        const decision = grokToolAllowed(update, allowedIds);
+        if (decision.ok && decision.id) {
+            allowedIds.add(decision.id);
+            if (toolOver(update))
+                openTools.delete(decision.id);
+            else
+                openTools.add(decision.id);
+        }
+        if (!decision.ok) {
+            input.log(`grok guard name=${decision.name ?? "tool"}`);
+            guard.current = { sessionId: sessionId ?? "", model: "", error: GROK_GUARD_MSG, bridgeRefused: true };
+        }
+    };
+    const readToolFile = () => {
+        if (!sessionId || toolsCheckedLater)
+            return toolsCheckedLater ? "pair" : "missing";
+        const names = grokToolsOfSession(input.grokHome, sessionId);
+        if (names === null)
+            return "missing";
+        toolsCheckedLater = true;
+        if (!samePair(names)) {
+            input.log(`grok tools count=${names.length}`);
+            guard.current = { sessionId, model: "", error: GROK_LIMITS_MSG, bridgeRefused: true };
+            return "bad";
+        }
+        return "pair";
+    };
+    const noteMissing = () => {
+        if (toolsMissingLogged || !sessionId)
+            return;
+        toolsMissingLogged = true;
+        input.log(`grok tools file absent session=${sessionId}`);
+    };
+    rpc.onNotification((method, params) => {
+        if (method !== "session/update")
+            return;
+        const update = isRecord(params.update) ? params.update : null;
+        if (!update)
+            return;
+        const kind = update.sessionUpdate;
+        if (!toolsCheckedLater && sessionId && (kind === "tool_call" || kind === "tool_call_update")) {
+            if (readToolFile() === "bad")
+                return;
+        }
+        guardUpdate(update);
+    });
+    rpc.onServerRequest((method, id, params) => {
+        if (method !== "session/request_permission") {
+            rpc.respondError(id, -32601, "Method not found");
+            return;
+        }
+        const call = isRecord(params.toolCall) ? params.toolCall : {};
+        const decision = grokToolAllowed(call, allowedIds);
+        if (decision.ok && decision.id)
+            allowedIds.add(decision.id);
+        if (!decision.ok)
+            input.log(`grok permission reject name=${decision.name ?? "tool"}`);
+        rpc.respond(id, permissionChoice(params, decision.ok));
+    });
+    const silenceMs = () => (openTools.size > 0 ? input.limits.idleMs * TOOL_IDLE_FACTOR : input.limits.idleMs);
+    const wantStop = () => {
+        if (cancelled || input.isCancelled())
+            return "cancel";
+        if (lineTooLong || rpc.lineTooLong())
+            return "line";
+        if (guard.current)
+            return "guard";
+        if (Date.now() - started >= input.limits.turnMaxMs)
+            return "idle";
+        if (Date.now() - lastLine >= silenceMs())
+            return "idle";
+        return null;
+    };
+    // One shared stop. Stop during initialize, or during the prompt, both send session/cancel once, wait, then end the group.
+    let stopPromise = null;
+    function finishCancel() {
+        if (stopPromise)
+            return stopPromise;
+        stopPromise = (async () => {
+            if (sessionId) {
+                try {
+                    rpc.notify("session/cancel", { sessionId });
+                }
+                catch { /* the pipe may already be closed */ }
+                await delay(CANCEL_WAIT_MS);
+            }
+            await killGroup(child.pid, platform);
+        })();
+        return stopPromise;
+    }
+    const cancelTimer = setInterval(() => {
+        if ((cancelled || input.isCancelled()) && !stopPromise)
+            void finishCancel();
+    }, 50);
+    if (typeof cancelTimer.unref === "function")
+        cancelTimer.unref();
+    try {
+        if (wantStop() === "cancel") {
+            await finishCancel();
+            return empty(GROK_NO_ANSWER_MSG);
+        }
+        if (rpc.spawnError() === "ENOENT")
+            return empty(GROK_NOT_INSTALLED);
+        const init = await rpc.request("initialize", CLIENT, STEP_MS);
+        const version = agentVersion(init);
+        if (!version || !grokVersionAtLeast(version)) {
+            input.log(`grok version=${version ?? "none"}`);
+            return empty(GROK_TOO_OLD);
+        }
+        const auth = authKind(init);
+        if (auth === "apiKey")
+            return empty(GROK_APIKEY_MSG, { signInRefused: true });
+        if (auth === "none")
+            return empty(GROK_NONE_MSG, { signInRefused: true });
+        const base = { cwd: input.cwd, mcpServers: [gilbServer(input.gilb)] };
+        base._meta = { systemPromptOverride: input.system };
+        let created;
+        if (input.resumeSessionId) {
+            try {
+                created = await rpc.request("session/resume", { ...base, sessionId: input.resumeSessionId }, STEP_MS);
+            }
+            catch (e) {
+                if (e instanceof GrokCallError && e.kind === "rpc") {
+                    input.log(`grok resume code=${e.code ?? 0}`);
+                    return { sessionId: input.resumeSessionId, model: "", error: GROK_RESUME_MSG, resumeFailed: true };
+                }
+                throw e;
+            }
+        }
+        else {
+            created = await rpc.request("session/new", base, STEP_MS);
+        }
+        const createdRow = isRecord(created) ? created : {};
+        sessionId = typeof createdRow.sessionId === "string" && createdRow.sessionId ? createdRow.sessionId : (input.resumeSessionId ?? "");
+        handle.sessionId = sessionId;
+        if (!sessionId)
+            return empty(pageError(input.noPaths, "session id missing"));
+        let model = currentOf(created, "model");
+        let latest = created;
+        const setOption = async (configId, value) => {
+            try {
+                latest = await rpc.request("session/set_config_option", { sessionId, configId, value }, STEP_MS);
+            }
+            catch (e) {
+                if (e instanceof GrokCallError && e.kind === "rpc")
+                    return false;
+                throw e;
+            }
+            return currentOf(latest, configId) === value;
+        };
+        const allow = { anyModel: input.anyModel };
+        if (input.model !== undefined && !grokModelAllowed(input.model, allow))
+            return { sessionId, model, error: GROK_MODEL_MSG };
+        const chosen = input.model ?? chooseGrokModel(parseGrokModels(created), allow);
+        if (input.model === undefined && !chosen)
+            return { sessionId, model, error: GROK_NO_MODEL_MSG };
+        if (chosen && chosen !== model) {
+            if (!await setOption("model", chosen))
+                return { sessionId, model, error: GROK_MODEL_MSG };
+            model = currentOf(latest, "model");
+        }
+        if (input.effort !== undefined) {
+            const supported = parseGrokModels(latest)?.find((m) => m.id === model)?.efforts ?? [];
+            const picked = input.clampEffort
+                ? input.clampEffort(input.effort, supported)
+                : (supported.includes(input.effort) ? input.effort : undefined);
+            if (picked && picked !== currentOf(latest, "reasoning_effort")) {
+                if (!MODEL_ID_RE.test(picked))
+                    return { sessionId, model, error: GROK_MODEL_MSG };
+                if (!await setOption("reasoning_effort", picked))
+                    return { sessionId, model, error: GROK_MODEL_MSG };
+            }
+        }
+        // The file is absent until a prompt has run (measured, b2/when.json), so a fresh session is checked on the first update.
+        // A file already on disk from an earlier turn is checked here, before any prompt.
+        const early = grokToolsOfSession(input.grokHome, sessionId);
+        if (early !== null && !samePair(early)) {
+            input.log(`grok tools count=${early.length}`);
+            noteTools(early, model);
+            return { sessionId, model, error: GROK_LIMITS_MSG, bridgeRefused: true };
+        }
+        if (early === null) {
+            expectFileLater = true;
+            toolsMissingLogged = false;
+        }
+        else {
+            toolsCheckedLater = true;
+        }
+        noteTools(early, model);
+        const blocks = [];
+        for (const image of input.images) {
+            if (typeof image.mediaType === "string" && image.mediaType && typeof image.data === "string" && image.data) {
+                blocks.push({ type: "image", mimeType: image.mediaType, data: image.data });
+            }
+        }
+        blocks.push({ type: "text", text: input.prompt });
+        const promptP = rpc.request("session/prompt", { sessionId, prompt: blocks }, input.limits.turnMaxMs);
+        const watchdog = new Promise((_resolve, reject) => {
+            const timer = setInterval(() => {
+                const why = wantStop();
+                if (!why)
+                    return;
+                clearInterval(timer);
+                reject(new GrokCallError(why, why === "line" ? "line" : why === "cancel" ? "exit" : "timeout"));
+            }, 50);
+            void promptP.then(() => clearInterval(timer), () => clearInterval(timer));
+        });
+        let result;
+        try {
+            result = await Promise.race([promptP, watchdog]);
+        }
+        catch (e) {
+            const stopped = guard.current;
+            if (stopped) {
+                await killGroup(child.pid, platform);
+                return { sessionId, model, error: stopped.error ?? GROK_GUARD_MSG, bridgeRefused: true };
+            }
+            if (e instanceof GrokCallError && (e.message === "cancel" || cancelled || input.isCancelled())) {
+                await finishCancel();
+                return { sessionId, model, error: GROK_NO_ANSWER_MSG };
+            }
+            if (e instanceof GrokCallError && (e.kind === "line" || e.message === "line")) {
+                await killGroup(child.pid, platform);
+                return { sessionId, model, error: GROK_LINE_MSG, bridgeRefused: true };
+            }
+            if (e instanceof GrokCallError && (e.message === "idle" || (e.kind === "timeout" && e.message === "idle"))) {
+                await killGroup(child.pid, platform);
+                return { sessionId, model, error: GROK_IDLE_MSG };
+            }
+            throw e;
+        }
+        const stopped = guard.current;
+        if (stopped)
+            return { sessionId, model, error: stopped.error ?? GROK_GUARD_MSG, bridgeRefused: true };
+        if (!toolsCheckedLater) {
+            const seen = readToolFile();
+            if (seen === "bad" || guard.current)
+                return { sessionId, model, error: GROK_LIMITS_MSG, bridgeRefused: true };
+            if (seen === "missing")
+                noteMissing();
+        }
+        const stop = isRecord(result) && typeof result.stopReason === "string" ? result.stopReason : "";
+        const usage = usageOf(result);
+        const spoken = textOfStop(stop, after, lastText || before);
+        const out = { sessionId, model };
+        if (spoken.answer !== undefined)
+            out.answer = spoken.answer;
+        if (spoken.error !== undefined)
+            out.error = spoken.error;
+        if (usage)
+            out.usage = usage;
+        const window = parseGrokModels(latest)?.find((m) => m.id === model)?.contextTokens;
+        if (window !== undefined)
+            out.contextTokens = window;
+        input.log(`grok end stop=${stop || "none"} ms=${Date.now() - started}`);
+        return out;
+    }
+    catch (e) {
+        if (cancelled || input.isCancelled()) {
+            await finishCancel();
+            return { sessionId: sessionId ?? "", model: "", error: GROK_NO_ANSWER_MSG };
+        }
+        if (e instanceof GrokCallError && e.kind === "exit" && e.message === "ENOENT") {
+            return empty(GROK_NOT_INSTALLED);
+        }
+        if (e instanceof GrokCallError && e.kind === "rpc" && isRefused(e.message, e.data)) {
+            return { sessionId: sessionId ?? "", model: "", error: GROK_REFUSED_MSG };
+        }
+        if (e instanceof GrokCallError && e.kind === "rpc" && isPlanLimit(e.message, e.data)) {
+            return { sessionId: sessionId ?? "", model: "", error: GROK_PLAN_LIMIT_MSG };
+        }
+        if (e instanceof GrokCallError && e.kind === "line") {
+            return { sessionId: sessionId ?? "", model: "", error: GROK_LINE_MSG, bridgeRefused: true };
+        }
+        if (e instanceof GrokCallError && (e.kind === "timeout" || e.kind === "exit")) {
+            return { sessionId: sessionId ?? "", model: "", error: e.kind === "timeout" ? GROK_IDLE_MSG : pageError(input.noPaths, "exited") };
+        }
+        const message = e instanceof Error ? e.message : "the request failed";
+        return { sessionId: sessionId ?? "", model: "", error: pageError(input.noPaths, message) };
+    }
+    finally {
+        clearInterval(cancelTimer);
+        if (expectFileLater && !toolsCheckedLater && sessionId && grokToolsOfSession(input.grokHome, sessionId) === null)
+            noteMissing();
+        if (input.hold)
+            input.hold.current = null;
+        try {
+            child.stdin?.end();
+        }
+        catch { /* already closed */ }
+        if (stopPromise)
+            await stopPromise;
+        await killGroup(child.pid, platform);
+    }
+}
+/** Asks the running turn to stop. That turn sends `session/cancel`, waits one second, then ends the process group. */
+async function cancelGrokTurn(handle) {
+    handle.cancel();
+}
+
+return { probeGrok, runGrokTurn, cancelGrokTurn, prepareGrokHome, chooseGrokModel, grokModelAllowed, GROK_NOT_INSTALLED, GROK_NO_MODEL_MSG, GROK_WINDOWS_MSG, GROK_NO_ANSWER_MSG, GROK_MODEL_MSG, GROK_UNREADABLE_MSG, GROK_IDLE_MS, GROK_TURN_MAX_MS };
+})();
 const { isReleaseAuthority, relayProof, relayWindowCheck, relayMac, relayMacInput, createNonceCache, releaseFor, reasonSentence, RELAY_TS_WINDOW_MS, RELAY_TS_FUTURE_MS, NONCE_TTL_MS } = (() => { /* inlined from src/releaseAuthority.ts by build-bridge.mjs; do not edit */
 /**
  * Release authority (0.5.0): the ONE place that decides whether a pairing may ask for, approve or confirm `ship.backend` and `bridge.sign`.
@@ -8172,7 +9645,7 @@ export function codexReplyStats(usage) {
 }
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.10.10";
+export const BRIDGE_BUILD = "0.11.0";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /**
@@ -18365,6 +19838,22 @@ export const CODEX_HOP_STANDARDS_SENTENCE = `Before you write or change code, lo
 export const CODEX_MAIN_HANDOFF_SENTENCE = "Follow your own agent's steps in their order, and open each standard a step hands off to before you act on it. When the step you are on names another agent for its work, or the person asks for one piece of work that one agent owns, hand it off at once, without reading that agent's standards yourself. A request for a new website, app or other result is a new project, not a piece of work for the coder: your own steps for a new project come first. When the hand-off returns, give its answer to the person whole, as your Relay rule says: do not shorten or summarise it, leave out any option it added for a free answer, and ask its questions in the question form your standards give (Question <n>: <topic>, then the numbered options as the standard words them). Add at most one line of your own, only if the person needs it, and put it before the answer. Then sign the message as your sign-off standard says: after a hand-off, the tag the answer ends with on the line above, and your own tag alone on the last line.";
 /** E7: the last sentence of a Codex NESTED hand-off turn only (a turn with a parent, started by run_named_role or ask_agent_concept; not a main turn, the coder helper or the web hop): fill in every field, mark estimates, ask about them. */
 export const CODEX_AGENT_DEPTH_SENTENCE = "Fill in every field that the template or rule your steps name lists for what you write, and leave none out because the request is short. When your steps name a Template, copy its blank as the skeleton of your answer and fill it line by line, keeping its field names, their order and its source marks. Where a field needs a number or level you were not given, give your best estimate rather than leaving it empty. Before you answer, check your draft against that template or rule field by field: each field holds only what the rule says it holds, in the form it gives, and you fix what does not match. Mark each part you estimated as an assumption, and end by asking the person about those parts, as your standards allow.";
+/** After the Codex chat sentences. How a Grok turn reaches a gilb tool. */
+export const GROK_TOOL_SENTENCE = "You reach every gilb tool through use_tool: its name is gilb__ and then the tool's name, for example gilb__read_record. When you do not know a tool's arguments, look it up once with search_tool. Ask for several lookups in one step when you can.";
+/** The names of this chat's gilb tools, after {@link GROK_TOOL_SENTENCE}. Empty when the turn has none. Past 80, the first 80 and a pointer to search_tool. */
+export function grokToolListSentence(names) {
+    if (names.length === 0)
+        return "";
+    const shown = names.slice(0, 80).map((name) => `gilb__${name}`);
+    const more = names.length > 80 ? ", and more: use search_tool" : "";
+    return `\nThe gilb tools in this chat: ${shown.join(", ")}${more}`;
+}
+/** HTTP 400 when a Grok turn asks for code, a coding hand-off, or any helper. */
+export const GROK_CHAT_ONLY = "Grok answers in chat only for now. For code in your folder, use Claude Code or Codex.";
+/** Hello and a turn, when the private folder cannot be made. */
+export const GROK_HOME_MSG = "The bridge could not prepare Grok's private folder.";
+/** Efforts a Grok turn may name. `ultra` is outside this list. */
+export const GROK_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 /** Efforts a Codex turn may name. Claude's list is separate and does not include `ultra`. */
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const CODEX_MODEL_RE = /^[a-z0-9][a-z0-9.-]{0,62}$/;
@@ -19241,6 +20730,29 @@ function codexBlockedItem(params, allowCode = false) {
         return "mcpToolCall to a server or tool this chat does not allow";
     return null;
 }
+/**
+ * Token use for a Grok message. The context window is the model's own figure. Counts are copied as Grok sent them.
+ * A missing window, or a model name the page cannot show, leaves the whole object out. Nothing is invented.
+ */
+function grokTurnUsage(usage, model, contextTokens) {
+    if (typeof contextTokens !== "number" || !Number.isInteger(contextTokens) || contextTokens < 0 || contextTokens > USAGE_MAX)
+        return undefined;
+    if (!REPLY_MODEL_ID.test(model))
+        return undefined;
+    const out = { model, contextWindow: contextTokens };
+    if (!usage)
+        return out;
+    const input = usageCount(usage.inputTokens);
+    const output = usageCount(usage.outputTokens);
+    const cache = usageCount(usage.cachedReadTokens);
+    if (input !== undefined)
+        out.inputTokens = input;
+    if (output !== undefined)
+        out.outputTokens = output;
+    if (cache !== undefined)
+        out.cacheReadInputTokens = cache;
+    return out;
+}
 /** Token use for the page. Cached input is not counted twice: the page adds the three input counts. */
 function codexTurnUsage(raw, model) {
     const last = asRecord(asRecord(raw)?.last);
@@ -19288,6 +20800,10 @@ export function codexNoPaths(text) {
 function rpcMessage(error) {
     const message = asRecord(error)?.message;
     return typeof message === "string" && message.trim() ? codexNoPaths(message.slice(0, 300)) : "the request failed";
+}
+/** The page's system text, the Codex chat sentences, then Grok's own sentence about gilb tools, then this chat's tool names. */
+function grokSystemText(system, mainTurn, handOffTurn, toolNames = []) {
+    return `${codexDeveloperInstructions(system, {}, false, mainTurn, handOffTurn)}\n\n${GROK_TOOL_SENTENCE}${grokToolListSentence(toolNames)}`;
 }
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
 function codexDeveloperInstructions(system, helpers = {}, codeTurn = false, mainTurn = false, handOffTurn = false, code = { preview: "", noProject: false }) {
@@ -19676,6 +21192,9 @@ export function resolveCodexLaunch(bin, env = process.env, o = {}) {
 /** Marks a Codex chat or probe child. Off Windows it leads its own process group, so stopping it signals the whole group. */
 const CODEX_CHILD = Symbol("codexChild");
 const codexStopJobs = new WeakMap();
+/** Marks a Grok chat or probe child. Stop asks the turn to send session/cancel and does not signal the process from here. */
+const GROK_CHILD = Symbol("grokChild");
+const grokHolds = new WeakMap();
 function childGone(child) {
     return child.exitCode !== null || child.signalCode !== null;
 }
@@ -20565,6 +22084,56 @@ export function checkCodexReady(codexBin, env = process.env, platformOpts = {}) 
             return { ok: false, installed: true, reason: reason === CODEX_UNCONFIRMED_HELLO ? CODEX_UNCONFIRMED_START : reason ?? "Could not start Codex: timed out" };
         return { ok: true, info: { version: facts.version, plan: facts.plan } };
     });
+}
+/** PATH with `~/.grok/bin` first. A short service PATH still finds Grok. The rest of the search is the Codex lookup, unchanged. */
+function grokLookupEnv(env, home, platform) {
+    const win = platform === "win32";
+    const sep = win ? ";" : ":";
+    const extra = (win ? path.win32 : path).join(home, ".grok", "bin");
+    const key = win ? (Object.keys(env).find((k) => k.toLowerCase() === "path") ?? "Path") : "PATH";
+    const cur = env[key] ?? "";
+    return { ...env, [key]: cur ? `${extra}${sep}${cur}` : extra };
+}
+/**
+ * Whether Grok can run a chat turn: installed, new enough, a subscription, and at least one allowed model.
+ * Windows is reported and never started. The probe removes its own session folder.
+ */
+export function checkGrokReady(grokBin, env = process.env, platformOpts = {}, anyModel = false, stateDir) {
+    const platform = platformOpts.platform ?? process.platform;
+    const home = platformOpts.home ?? os.homedir();
+    const launch = resolveCodexLaunch(grokBin, grokLookupEnv(env, home, platform), { ...platformOpts, home });
+    if (platform === "win32") {
+        if (!launch.ok && launch.reason === CODEX_NOT_INSTALLED)
+            return Promise.resolve({ ok: false, installed: false, reason: GROK_NOT_INSTALLED });
+        return Promise.resolve({ ok: false, installed: true, reason: GROK_WINDOWS_MSG });
+    }
+    if (!launch.ok)
+        return Promise.resolve({ ok: false, installed: launch.reason !== CODEX_NOT_INSTALLED, reason: launch.reason === CODEX_NOT_INSTALLED ? GROK_NOT_INSTALLED : launch.reason });
+    const dir = stateDir ? path.join(stateDir, "grok-home") : path.join(os.tmpdir(), `grok-home-check-${process.pid}`);
+    const made = prepareGrokHome(dir);
+    if (!made.ok)
+        return Promise.resolve({ ok: false, installed: true, reason: GROK_HOME_MSG });
+    return probeGrok({
+        launch: launch.prefix.length > 0 ? { command: launch.command, prefix: launch.prefix } : { command: launch.command },
+        cwd: os.tmpdir(),
+        env,
+        grokHome: dir,
+        anyModel,
+        platform,
+        ...(platformOpts.grokKeepEnv ? { extraKeep: platformOpts.grokKeepEnv } : {}),
+    }).then((facts) => {
+        if (facts.failed)
+            return { ok: false, installed: true, reason: facts.reason ?? GROK_UNREADABLE_MSG };
+        if (!facts.installed || !facts.supported || facts.signIn !== "subscription" || !facts.version || !facts.models || facts.models.length === 0) {
+            return { ok: false, installed: facts.installed, reason: facts.reason ?? GROK_UNREADABLE_MSG };
+        }
+        return { ok: true, info: { version: facts.version } };
+    });
+}
+/** True when the Grok command is on disk. Lookup only: nothing is started. On Windows a found program that cannot be started still counts as found. */
+function grokCommandFound(bin, env) {
+    const launch = resolveCodexLaunch(bin, grokLookupEnv(env, os.homedir(), process.platform), {});
+    return launch.ok || launch.reason !== CODEX_NOT_INSTALLED;
 }
 /**
  * S-NESTGIT-1 fix-up 1: may a program of the Codex code turn that just ended still run? Linux: yes (not proven that the sandbox's namespace ends with the command, so it counts as a risk: one extra clean before the next turn; a hook the person adds later still stays, since the record is used once). Windows: yes unless the ending was proven
@@ -22011,19 +23580,32 @@ export function codexSelfTestUnsafe(i) {
     return !!e?.result && !e.result.ok && e.result.kind === "unsafe" && now - e.at < CODEX_SELFTEST_FAIL_KEEP_MS;
 }
 /**
- * Whether the bridge starts, from the two engine checks. One ready engine is enough.
- * When neither is ready and Codex is not installed, the message is the Claude reason alone,
- * so a computer that has no Codex sees the same sentence as before.
+ * Whether the bridge starts, from the engine checks. One ready engine is enough.
+ * When neither Claude nor Codex is ready and Codex is not installed, and Grok is not passed, the message is the Claude reason alone,
+ * so a computer that has no Codex sees the same sentence as before. A Grok check is used only when it is passed.
  * @param claude The Claude subscription check.
  * @param codex The Codex readiness check.
+ * @param grok The Grok readiness check. Omitted: the answer is the two-engine one, byte for byte.
  * @returns Start, with one billing line per ready engine, or do not start, with the message to print.
  */
-export function decideStart(claude, codex) {
-    // Spec: Chat.CodexConnect.EitherEngine — start when either engine is ready.
-    if (!claude.ok && !codex.ok) {
-        if (!codex.installed)
+export function decideStart(claude, codex, grok) {
+    const grokOk = grok?.ok === true;
+    // Spec: Chat.CodexConnect.EitherEngine — start when either engine is ready. Grok is a third way in only when the caller passes it.
+    if (!claude.ok && !codex.ok && !grokOk) {
+        if (grok === undefined) {
+            if (!codex.installed)
+                return { start: false, message: claude.reason };
+            return { start: false, message: `Claude Code: ${claude.reason}\nCodex: ${codex.reason}` };
+        }
+        const grokInstalled = grok.ok ? false : grok.installed;
+        if (!codex.installed && !grokInstalled)
             return { start: false, message: claude.reason };
-        return { start: false, message: `Claude Code: ${claude.reason}\nCodex: ${codex.reason}` };
+        const lines = [`Claude Code: ${claude.reason}`];
+        if (codex.installed)
+            lines.push(`Codex: ${codex.reason}`);
+        if (!grok.ok && grok.installed)
+            lines.push(`Grok: ${grok.reason}`);
+        return { start: false, message: lines.join("\n") };
     }
     const billingLines = [];
     if (claude.ok) {
@@ -22032,6 +23614,8 @@ export function decideStart(claude, codex) {
     }
     if (codex.ok)
         billingLines.push(codexBillingLine(codex.info.plan));
+    if (grokOk)
+        billingLines.push("the person's Grok subscription");
     return { start: true, claudeReady: claude.ok, codexReady: codex.ok, billingLines };
 }
 /**
@@ -22748,7 +24332,7 @@ export function createBridge(opts = {}) {
         })
         : null;
     /** A code turn inside a project may use the action tools; the kinds listed (and the ship kind) are decided afresh at each call. */
-    const actionTurn = (t) => actionBook !== null && t.code && t.engine !== "codex" && !t.parent && t.proj !== null; // Claude code turns only: a Codex code turn lists no bridge tool beyond the chat's own
+    const actionTurn = (t) => actionBook !== null && t.code && t.engine === "claude" && !t.parent && t.proj !== null; // Claude code turns only: a Codex or Grok turn lists no bridge tool beyond the chat's own
     const projectRefOf = (t) => (t.proj ? { id: t.proj.name, folderId: t.proj.id, root: t.proj.path } : null);
     /**
      * Why setting grants are off, or "": the state folder is inside the code folder (or ~/Developer), where a code turn can write, so the store could not be
@@ -22802,7 +24386,7 @@ export function createBridge(opts = {}) {
         return why ? latchGrantsOff(why) : "";
     };
     /** Does this turn get the request tool? A top code turn inside a project, running inside the OS sandbox. */
-    const settingTurn = (t) => grantBook !== null && grantsOff() === "" && t.code && t.engine !== "codex" && !t.parent && t.proj !== null && (t.computer ? sandboxedTurn(t) : !t.filesOnly && codePlatform !== "win32");
+    const settingTurn = (t) => grantBook !== null && grantsOff() === "" && t.code && t.engine === "claude" && !t.parent && t.proj !== null && (t.computer ? sandboxedTurn(t) : !t.filesOnly && codePlatform !== "win32");
     /** The turn's settings with this project's grants applied (read afresh from disk, every one checked again). */
     const withGrants = (t, base, mode) => {
         const ref = projectRefOf(t);
@@ -23121,25 +24705,27 @@ export function createBridge(opts = {}) {
     const turnOfGroup = new Map();
     /**
      * One line each time the bridge stops a code turn's processes, so "why did my background agent end" has an answer in the log:
-     * `turn-stop reason=<reap|request-close|cancel|update-restart> engine=<claude|codex> turn=<id> pid=<pgid> descendants=<n> turnAgeMs=<n>`.
+     * `turn-stop reason=<reap|request-close|cancel|update-restart> engine=<claude|codex|grok> turn=<id> pid=<pgid> descendants=<n> turnAgeMs=<n>`.
      * Only ids and counts: never a prompt, a token or a path. A stop is usually followed by the reap (claude exits), so one turn can show two lines.
+     * A Grok chat turn is not a code child, so it is not in this map and has no turn-stop line.
      */
     /** E3 switch: `base` sends a Codex agent turn's system text as baseInstructions, the default `developer` as developerInstructions (the way before E3). */
     const codexBase = opts.codexInstructions === "base";
     const diagOn = opts.diag === true;
     /** S-RUNFIX-5: the Open app sentence of a turn, or "" when its page shows no button. It names the project folder (or the code folder) by its full path, so the AI never guesses it: never write it to a log. A files-only turn has no command tool, so it is not told to build. */
-    const previewFor = (turn, dir = (turn.proj ?? workspace)?.path ?? "") => (turn.preview ? (turn.filesOnly && turn.engine !== "codex" ? previewFilesOnlySentence : previewSentence)(codePlatform, dir) : "");
+    const previewFor = (turn, dir = (turn.proj ?? workspace)?.path ?? "") => (turn.preview ? (turn.filesOnly && turn.engine === "claude" ? previewFilesOnlySentence : previewSentence)(codePlatform, dir) : "");
     /** `--diag`: the one start line of a turn. What the model is told and offered, in lengths, a head of 80 characters and tool names; never a prompt, an argument or a result. */
     const diagStart = (turn) => {
         if (!diagOn || turn.diag)
             return;
         const codex = turn.engine === "codex";
+        const grok = turn.engine === "grok";
         // The dump and the log get a placeholder where the text sent has the folder's full path; sysLen stays the length of what is sent.
-        const textWith = (preview) => codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+        const textWith = (preview) => grok ? grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web, turn.tools.map((t) => t.name)) : codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
         const text = textWith(previewFor(turn, "<project folder>"));
         const sentLen = textWith(previewFor(turn)).length;
-        const instr = codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
-        const asking = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
+        const instr = grok ? "grok-system" : codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
+        const asking = (turn.code && turn.engine === "claude") || (turn.engine === "claude" && planWebTurn(turn));
         let tools = "";
         try {
             tools = servedTools(turn, false, asking).map((t) => diagToolName(t.name)).join(",");
@@ -23212,6 +24798,12 @@ export function createBridge(opts = {}) {
     const stopChild = async (c) => {
         if (c && c[CODEX_CHILD])
             return stopCodexProcess(c, codexKillOpts());
+        if (c && c[GROK_CHILD]) {
+            const hold = grokHolds.get(c);
+            if (hold?.current)
+                void cancelGrokTurn(hold.current);
+            return;
+        }
         const tr = c?.pid !== undefined ? tracks.get(c.pid) : undefined;
         if (tr && platform !== "win32" && listingLeft() > 0)
             await withinListingBudget(snapshotTrack(tr)); // Windows: no wait before the kill (the last periodic look is used) // a last look, but a stop never waits long for it
@@ -23975,7 +25567,7 @@ export function createBridge(opts = {}) {
         }
         // Every code turn has the bridge's approval tool: a folder turn's WebFetch is asked in both approval settings, Windows files-only too (0.5.5).
         // The plan-web approval tool is Claude Code's permission prompt tool; a Codex turn lists only the chat's own tools, which the start check compares.
-        const askingTurn = (turn.code && turn.engine !== "codex") || (turn.engine !== "codex" && planWebTurn(turn));
+        const askingTurn = (turn.code && turn.engine === "claude") || (turn.engine === "claude" && planWebTurn(turn));
         if (method === "tools/list") {
             return ok({ tools: servedTools(turn, asHelper, askingTurn) });
         }
@@ -25985,6 +27577,211 @@ export function createBridge(opts = {}) {
     };
     /** S-WIN2d-7c: the setup sentence this account gets. The administrator check only picks the sentence now; it refuses nothing. */
     const winSetupSentence = async (m) => (m === CODEX_WIN_SETUP_MSG && codePlatform === "win32" && (await winAdmin()) === "standard" ? CODEX_WIN_STANDARD_SETUP_MSG : m);
+    let grokCache = null;
+    let grokChecking = false;
+    let grokProbeChild = null;
+    let grokProbeGen = 0;
+    let grokProbeEndedAt = Number.NEGATIVE_INFINITY;
+    let grokLaunchMemo;
+    const grokWanted = typeof opts.grokBin === "string" && opts.grokBin.length > 0;
+    const grokLive = new Set();
+    const grokHomeDir = path.join(opts.stateDir ? path.resolve(opts.stateDir) : workDir, "grok-home");
+    let grokHomeReady = null;
+    const ensureGrokHome = () => {
+        if (grokHomeReady)
+            return grokHomeReady;
+        const made = prepareGrokHome(grokHomeDir);
+        grokHomeReady = made.ok ? made : { ok: false };
+        return grokHomeReady;
+    };
+    const getGrokLaunch = () => {
+        if (!grokWanted)
+            return { ok: false, reason: GROK_NOT_INSTALLED };
+        const platformNow = opts.platformOpts?.platform ?? process.platform;
+        if (platformNow !== "win32" && grokLaunchMemo?.ok && [grokLaunchMemo.command, ...grokLaunchMemo.prefix].every((f) => !path.isAbsolute(f) || fs.existsSync(f))) {
+            return { ok: true, command: grokLaunchMemo.command, prefix: grokLaunchMemo.prefix };
+        }
+        grokLaunchMemo = undefined;
+        const next = resolveCodexLaunch(opts.grokBin, grokLookupEnv(env, home, platformNow), { ...(opts.platformOpts ?? {}), home });
+        // Windows is reported and never started, even when the program is there.
+        if (platformNow === "win32") {
+            if (!next.ok && next.reason === CODEX_NOT_INSTALLED)
+                return { ok: false, reason: GROK_NOT_INSTALLED };
+            return { ok: false, reason: GROK_WINDOWS_MSG };
+        }
+        if (!next.ok)
+            return { ok: false, reason: next.reason === CODEX_NOT_INSTALLED ? GROK_NOT_INSTALLED : next.reason };
+        grokLaunchMemo = next;
+        return { ok: true, command: next.command, prefix: next.prefix };
+    };
+    const grokLaunchOf = (l) => (l.prefix.length > 0 ? { command: l.command, prefix: l.prefix } : { command: l.command });
+    const watchGrok = (child) => {
+        grokLive.add(child);
+        child.on("exit", () => { grokLive.delete(child); });
+    };
+    /** session/cancel when the turn has a handle; otherwise SIGTERM. Then wait, then SIGKILL. A probe child has no handle. */
+    const endGrokChild = async (c) => {
+        if (childGone(c))
+            return;
+        const hold = grokHolds.get(c);
+        if (hold?.current)
+            void cancelGrokTurn(hold.current);
+        else {
+            const pid = c.pid;
+            if (pid !== undefined && platform !== "win32") {
+                try {
+                    process.kill(-pid, "SIGTERM");
+                }
+                catch { /* gone */ }
+            }
+            try {
+                c.kill("SIGTERM");
+            }
+            catch { /* gone */ }
+        }
+        if (await waitChildGone(c, 6000))
+            return;
+        if (c.pid !== undefined && platform !== "win32") {
+            try {
+                process.kill(-c.pid, "SIGKILL");
+            }
+            catch { /* gone */ }
+        }
+        try {
+            c.kill("SIGKILL");
+        }
+        catch { /* gone */ }
+    };
+    const grokAccountOf = (signIn) => (signIn === "subscription" ? "grok" : signIn === "apiKey" || signIn === "none" || signIn === "unknown" ? signIn : "unknown");
+    const grokHelloModels = (models) => {
+        const rows = models.filter((m) => grokModelAllowed(m.id, { anyModel: opts.grokAnyModel === true }));
+        const pick = chooseGrokModel(rows, { anyModel: opts.grokAnyModel === true });
+        return rows.map((m) => ({ id: m.id, label: m.label, default: pick !== null && m.id === pick, efforts: [...m.efforts] }));
+    };
+    const rememberGrokProbe = (s, gen) => {
+        if (gen !== grokProbeGen || bridgeClosing)
+            return;
+        // A probe that failed says nothing about the sign-in, so it never replaces a good answer.
+        if (s.failed === true && grokCache && !grokCache.reason) {
+            log(`grok probe failed; the good result from ${Math.round((now() - grokCache.at) / 1000)} s ago is kept`);
+            return;
+        }
+        const models = s.models ? grokHelloModels(s.models) : [];
+        let reason = s.reason;
+        if (!reason && s.failed)
+            reason = GROK_UNREADABLE_MSG;
+        if (!reason && s.installed && s.supported && grokAccountOf(s.signIn) === "grok" && models.length === 0)
+            reason = GROK_NO_MODEL_MSG;
+        const next = { installed: s.installed, version: s.version, supported: s.supported, account: grokAccountOf(s.signIn), models, at: now() };
+        if (reason)
+            next.reason = reason;
+        grokCache = next;
+    };
+    async function runGrokProbeBody(gen) {
+        const stale = () => gen !== grokProbeGen || bridgeClosing;
+        try {
+            const launch = getGrokLaunch();
+            if (!launch.ok) {
+                if (!stale())
+                    rememberGrokProbe({ installed: launch.reason !== GROK_NOT_INSTALLED, version: null, supported: false, signIn: "unknown", models: null, reason: launch.reason }, gen);
+                return;
+            }
+            const made = ensureGrokHome();
+            if (!made.ok) {
+                if (!stale())
+                    rememberGrokProbe({ installed: true, version: null, supported: false, signIn: "unknown", models: null, reason: GROK_HOME_MSG }, gen);
+                return;
+            }
+            const facts = await probeGrok({
+                launch: grokLaunchOf(launch),
+                cwd: workDir,
+                env,
+                grokHome: grokHomeDir,
+                anyModel: opts.grokAnyModel === true,
+                ...(opts.platformOpts?.platform ? { platform: opts.platformOpts.platform } : {}),
+                ...(opts.platformOpts?.grokKeepEnv ? { extraKeep: opts.platformOpts.grokKeepEnv } : {}),
+                log,
+                onChild: (child) => {
+                    grokProbeChild = child;
+                    watchGrok(child);
+                    child.unref();
+                    unrefStream(child.stdin);
+                    unrefStream(child.stdout);
+                    unrefStream(child.stderr);
+                    if (stale()) {
+                        try {
+                            child.kill("SIGTERM");
+                        }
+                        catch { /* gone */ }
+                    }
+                },
+            });
+            if (!stale())
+                rememberGrokProbe(facts, gen);
+        }
+        finally {
+            grokChecking = false;
+            grokProbeEndedAt = now();
+            if (gen === grokProbeGen)
+                grokProbeChild = null;
+        }
+    }
+    function startGrokProbe() {
+        if (!grokWanted || grokChecking || bridgeClosing)
+            return;
+        grokChecking = true;
+        const gen = ++grokProbeGen;
+        void runGrokProbeBody(gen);
+    }
+    /** A paired hello refreshes a result older than 30 s. It does not wait. */
+    function refreshGrokProbe() {
+        const age = grokCache ? now() - Math.max(grokCache.at, grokProbeEndedAt) : Number.POSITIVE_INFINITY;
+        if (age > 30_000)
+            startGrokProbe();
+    }
+    function stopGrokProbe() {
+        grokProbeGen += 1;
+        const c = grokProbeChild;
+        grokProbeChild = null;
+        if (!c)
+            return Promise.resolve();
+        return endGrokChild(c);
+    }
+    function waitGrokProbeDone() {
+        if (!grokChecking)
+            return Promise.resolve();
+        return new Promise((resolve) => {
+            let timer;
+            const cap = setTimeout(() => { clearInterval(timer); resolve(); }, 2000);
+            timer = setInterval(() => {
+                if (!grokChecking) {
+                    clearInterval(timer);
+                    clearTimeout(cap);
+                    resolve();
+                }
+            }, 20);
+        });
+    }
+    function grokHelloEntry() {
+        const c = grokCache;
+        const installed = grokWanted && (c?.installed ?? false);
+        const supported = grokWanted && (c?.supported ?? false);
+        const account = grokWanted ? (c?.account ?? "unknown") : "unknown";
+        const models = grokWanted ? (c?.models ?? []) : [];
+        const ready = installed && supported && account === "grok" && models.some((m) => m.default);
+        const grok = {
+            id: "grok", name: "Grok", installed, version: grokWanted ? (c?.version ?? null) : null, supported, account,
+            ready, billing: "grok-subscription", models, efforts: [...GROK_EFFORTS],
+            codeTurns: false, images: ready, delegateCoding: false, approvals: ["session"], research: false,
+        };
+        if (grokWanted && grokChecking)
+            grok.checking = true;
+        if (!grokWanted)
+            grok.reason = GROK_NOT_INSTALLED;
+        else if (c?.reason)
+            grok.reason = c.reason;
+        return grok;
+    }
     function enginesHello() {
         const c = codexCache;
         const installed = codexWanted && (c?.installed ?? false);
@@ -26017,7 +27814,7 @@ export function createBridge(opts = {}) {
             claude.ready = false;
             claude.reason = opts.claudeNotReady;
         }
-        return [claude, codex];
+        return [claude, codex, grokHelloEntry()];
     }
     /**
      * A Codex code turn's approval request (also its coder helper's) is ALWAYS declined, in both modes, and no card is shown. P6 measured that `accept` runs the command outside
@@ -26088,6 +27885,82 @@ export function createBridge(opts = {}) {
             notes = [...leftNotes, CODEX_AFTER_FAILED_MSG];
         }
         return withCodexNotes(out, [...g.notes, ...notes, ...askNotes]);
+    }
+    /**
+     * One Grok chat turn. The child runs in the bridge's own work folder, never in the person's project.
+     * Stop, a closed page and the bridge's close all end it: session/cancel first, then the process.
+     */
+    async function runGrok(turn, mode, prompt) {
+        const launch = getGrokLaunch();
+        if (!launch.ok)
+            return { error: launch.reason, sessionId: mode.sessionId, model: "", bridgeRefused: true };
+        const made = ensureGrokHome();
+        if (!made.ok)
+            return { error: GROK_HOME_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true };
+        const text = turn.images.length > 0 && !prompt.trim() ? IMAGE_DEFAULT_PROMPT : prompt;
+        const system = grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web, turn.tools.map((t) => t.name));
+        const hold = { current: null };
+        const resume = mode.resume && mode.sessionId ? mode.sessionId : "";
+        const out = await runGrokTurn({
+            launch: grokLaunchOf(launch),
+            cwd: workDir,
+            env,
+            grokHome: grokHomeDir,
+            profilePath: made.profilePath,
+            system,
+            prompt: text,
+            images: turn.images,
+            ...(turn.model ? { model: turn.model } : {}),
+            ...(turn.effort ? { effort: turn.effort } : {}),
+            ...(resume ? { resumeSessionId: resume } : {}),
+            gilb: { url: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}` },
+            anyModel: opts.grokAnyModel === true,
+            clampEffort,
+            limits: { idleMs: GROK_IDLE_MS, turnMaxMs: GROK_TURN_MAX_MS },
+            log,
+            onChild: (child) => {
+                child[GROK_CHILD] = true;
+                grokHolds.set(child, hold);
+                turn.child = child;
+                watchGrok(child);
+            },
+            onStatus: (status) => {
+                turn.send("status", {
+                    engine: "grok",
+                    account: "grok",
+                    tools: turn.tools.map((t) => t.name),
+                    mcpServers: [{ name: "gilb", tools: turn.tools.length }],
+                    model: status.model,
+                });
+            },
+            isCancelled: () => turn.cancelRequested || turn.closed || bridgeClosing,
+            noPaths: codexNoPaths,
+            ...(opts.platformOpts?.platform ? { platform: opts.platformOpts.platform } : {}),
+            ...(opts.platformOpts?.grokKeepEnv ? { extraKeep: opts.platformOpts.grokKeepEnv } : {}),
+            hold,
+        });
+        turn.child = null;
+        for (const id of [...turn.pending.keys()])
+            cancelCall(turn, id);
+        for (const a of [...turn.approvals.values()])
+            a.settle(false, "The turn ended.");
+        if (out.answer !== undefined && !out.error) {
+            const usage = grokTurnUsage(out.usage, out.model, out.contextTokens);
+            return {
+                result: { type: "result", result: out.answer, is_error: false },
+                sessionId: out.sessionId,
+                model: out.model,
+                ...(usage ? { grokUsage: usage } : {}),
+            };
+        }
+        return {
+            error: out.error ?? GROK_NO_ANSWER_MSG,
+            sessionId: out.sessionId || mode.sessionId,
+            model: out.model,
+            ...(out.bridgeRefused ? { bridgeRefused: true } : {}),
+            ...(out.signInRefused ? { apiKeyRefused: true } : {}),
+            ...(out.resumeFailed ? { resumeFailed: true } : {}),
+        };
     }
     /** S-FREE-4a: may this Codex code hand-off still start? No once it or its turn was stopped or ended, its page is unpaired, its turn no longer waits for the call, or the bridge closes. */
     function codeHopGone(hop) {
@@ -27310,8 +29183,8 @@ export function createBridge(opts = {}) {
             if (researchOff)
                 return json(res, 409, { error: RESEARCH_NOT_AVAILABLE });
         }
-        // An engine the bridge does not know is refused before any model check, so a typo never starts a child.
-        if (body.engine !== undefined && body.engine !== "claude" && body.engine !== "codex")
+        // An engine the bridge does not know is refused before any model check, so a typo never starts a child. A new name is not Claude.
+        if (body.engine !== undefined && body.engine !== "claude" && body.engine !== "codex" && body.engine !== "grok")
             return json(res, 400, { error: "That engine is not known." });
         const me = callerKey(req);
         // A usable parent decides the engine. The full hand-off checks stay below, so a missing parent is still 404 in the same place.
@@ -27319,7 +29192,7 @@ export function createBridge(opts = {}) {
         const engineParent = hinted && !hinted.closed && !hinted.cancelRequested && hinted.owner === me ? hinted : null;
         if (engineParent && body.engine !== undefined && body.engine !== engineParent.engine)
             return json(res, 400, { error: "A hand-off runs on its turn's engine." });
-        const engine = engineParent ? engineParent.engine : body.engine === "codex" ? "codex" : "claude";
+        const engine = engineParent ? engineParent.engine : body.engine === "codex" ? "codex" : body.engine === "grok" ? "grok" : "claude";
         // MX2a: `helpers.coding` may be `{ engine, model }`. An object naming this turn's own engine is the plain model string from here on (the same body as ever);
         // an object naming the other engine is checked here, before any child, and in this batch is always refused at the last check (the bridge cannot run it yet).
         if (isPlainObject(body.helpers) && isPlainObject(body.helpers.coding)) {
@@ -27375,6 +29248,24 @@ export function createBridge(opts = {}) {
             parsedEfforts = parseHelperEfforts(body, CODEX_EFFORTS);
             if ("error" in parsedEfforts)
                 return json(res, 400, { error: parsedEfforts.error });
+        }
+        else if (engine === "grok") {
+            // Grok is chat only. These are refused before any child. A model must be grok-… and one hello is holding. An effort outside the five is refused; one the model lacks is clamped later.
+            if (body.delegateCoding !== undefined && typeof body.delegateCoding !== "boolean")
+                return json(res, 400, { error: BAD_REQUEST });
+            if (body.mode === "code" || body.delegateCoding === true || body.helpers !== undefined)
+                return json(res, 400, { error: GROK_CHAT_ONLY });
+            if (typeof body.model === "string") {
+                const held = grokCache?.models ?? [];
+                if (!body.model.startsWith("grok-") || !grokModelAllowed(body.model, { anyModel: opts.grokAnyModel === true }) || !held.some((m) => m.id === body.model))
+                    return json(res, 400, { error: GROK_MODEL_MSG });
+            }
+            else if (body.model !== undefined)
+                return json(res, 400, { error: GROK_MODEL_MSG });
+            if (body.effort !== undefined && (typeof body.effort !== "string" || !GROK_EFFORTS.includes(body.effort)))
+                return json(res, 400, { error: GROK_MODEL_MSG });
+            parsedHelpers = { helpers: {} };
+            parsedEfforts = { helperEfforts: {} };
         }
         else {
             // The model and the effort the person chose (chat and code turns); delegateCoding is for code turns only.
@@ -27435,7 +29326,7 @@ export function createBridge(opts = {}) {
                 return json(res, 404, { error: "The turn that asked for this hand-off is not running." });
             if (parent.parent)
                 return json(res, 400, { error: "A hand-off cannot hand off again." });
-            if (isWeb && (parent.code || parent.live))
+            if (isWeb && (parent.code || parent.live || parent.engine === "grok"))
                 return json(res, 409, { error: RESEARCH_NOT_AVAILABLE });
             if (isWeb && body.parentCallId === undefined)
                 return json(res, 409, { error: RESEARCH_GONE });
@@ -27630,8 +29521,8 @@ export function createBridge(opts = {}) {
             ...(clientRef ? { clientRef } : {}),
             // Background job runtime: a code turn keeps its CLI session open, numbers its events and lets the page leave and come back.
             // Only a page that asks for it (`live: true`, a page that can re-attach) gets a live turn; an older page keeps the one-shot turn that ends with its request.
-            ...(isCode && !parent && liveInputOn && body.live === true && engine !== "codex" ? { live: { log: new TurnLog(opts.liveLog?.maxEvents, opts.liveLog?.maxBytes), attached: new Set(), bg: new Map(), all: new Set(), awaitingResult: false, pending: [], answers: 0, progressAt: -Infinity, cliStopLine: "", stdinClosed: false, resultSeen: false, lastEventAt: now(), toolCtx, texts: toolCtx ? [toolCtx.userText] : [], pages: new Map() } } : {}),
-            ...(isCode && !parent && !(liveInputOn && body.live === true && engine !== "codex") ? { inputQueue: [] } : {}),
+            ...(isCode && !parent && liveInputOn && body.live === true && engine === "claude" ? { live: { log: new TurnLog(opts.liveLog?.maxEvents, opts.liveLog?.maxBytes), attached: new Set(), bg: new Map(), all: new Set(), awaitingResult: false, pending: [], answers: 0, progressAt: -Infinity, cliStopLine: "", stdinClosed: false, resultSeen: false, lastEventAt: now(), toolCtx, texts: toolCtx ? [toolCtx.userText] : [], pages: new Map() } } : {}),
+            ...(isCode && !parent && !(liveInputOn && body.live === true && engine === "claude") ? { inputQueue: [] } : {}),
             ...(isWeb ? { web: { addresses: [], searchIds: new Set(), store: new PageStore(), slot: new FindingsSlot(), waiters: new Set(), refused: false, answered: false } } : {}),
         };
         if (parent) {
@@ -27720,7 +29611,7 @@ export function createBridge(opts = {}) {
                 content: webContent,
                 model: model || turn.model,
                 ...(turn.effort ? { effort: turn.effort } : {}),
-                payer: turn.engine === "codex" ? "person-codex" : "person-claude-code",
+                payer: turn.engine === "codex" ? "person-codex" : turn.engine === "grok" ? "person-grok" : "person-claude-code",
             });
         };
         // A hand-off (a code one too) is stopped by the bridge after HOP_MAX_MS, whatever the page does. A Claude code turn has no wall-clock limit of its own, and the turn's CLI itself waits
@@ -27834,7 +29725,7 @@ export function createBridge(opts = {}) {
             if (!anyObject)
                 return;
             // A process that survived the stop of an earlier turn and is still alive could change the folder or .git while git runs (FN4).
-            if (residual.size > 0 && !(platform === "win32" && !turn.computer && turn.engine !== "codex")) { // a Codex code turn runs commands on Windows too (8a), so its leftovers are looked for
+            if (residual.size > 0 && !(platform === "win32" && !turn.computer && turn.engine === "claude")) { // a Codex code turn runs commands on Windows too (8a), so its leftovers are looked for
                 const rows = await procList();
                 if (!rows || stillMatching([...residual], rows).length > 0) {
                     const reason = "A process left from an earlier turn is still running, so the changes made outside the chat were not saved.";
@@ -27883,7 +29774,7 @@ export function createBridge(opts = {}) {
             // Nothing of the turn may still run while the bridge's git does: it could change .git between the checks and git.
             // This looks only at THIS turn's own processes. What stops a second writer in the same .git is not this check: the busy guard (held until the save has finished) and the private
             // git dir `git add` runs in. Windows outside computer mode is files-only (no command tool), so the turn starts no process of its own; the look (a PowerShell start, seconds) is skipped there.
-            const alive = platform === "win32" && !turn.computer && turn.engine !== "codex" ? null : await turnProcsStillAlive(turn.codePids);
+            const alive = platform === "win32" && !turn.computer && turn.engine === "claude" ? null : await turnProcsStillAlive(turn.codePids);
             if (alive) {
                 if (noChangeSeen)
                     return; // nothing was seen to save: no error for a process that still runs
@@ -27924,7 +29815,7 @@ export function createBridge(opts = {}) {
         /** One answer of the CLI as the page's event: `message`, or `error` when the CLI called it one. */
         const sendAnswer = (result, model, lastStep, sid, codexUsage) => {
             if (result.is_error) {
-                send("error", { message: `${turn.engine === "codex" ? "Codex" : "Claude Code"}: ${String(result.result ?? "the turn failed").slice(0, 500)}` });
+                send("error", { message: `${turn.engine === "codex" ? "Codex" : turn.engine === "grok" ? "Grok" : "Claude Code"}: ${String(result.result ?? "the turn failed").slice(0, 500)}` });
                 return;
             }
             if (turn.diag)
@@ -27943,6 +29834,24 @@ export function createBridge(opts = {}) {
                     sessionId: sid,
                     ...(usage ? { usage } : {}),
                     ...(codexStats ? { replyStats: codexStats } : {}),
+                    ...(turn.budgetSpent ? { budgetSpent: true } : {}),
+                });
+                return;
+            }
+            if (turn.engine === "grok") {
+                // Usage is only for the person's turn. A hand-off's message leaves it out. Counts Grok did not send are left out.
+                const usage = parent ? undefined : codexUsage;
+                const grokStats = parent ? undefined : codexReplyStats(codexUsage);
+                send("message", {
+                    role: "assistant",
+                    content: String(result.result ?? ""),
+                    model,
+                    ...(turn.effort ? { effort: turn.effort } : {}),
+                    payer: "person-grok",
+                    engine: "grok",
+                    sessionId: sid,
+                    ...(usage ? { usage } : {}),
+                    ...(grokStats ? { replyStats: grokStats } : {}),
                     ...(turn.budgetSpent ? { budgetSpent: true } : {}),
                 });
                 return;
@@ -27991,10 +29900,10 @@ export function createBridge(opts = {}) {
                 send("error", { message: "The turn was cancelled." });
             }
             else if (out.error || !out.result) {
-                send("error", { message: out.error ?? (turn.engine === "codex" ? "Codex gave no answer." : "Claude Code gave no answer.") });
+                send("error", { message: out.error ?? (turn.engine === "codex" ? "Codex gave no answer." : turn.engine === "grok" ? GROK_NO_ANSWER_MSG : "Claude Code gave no answer.") });
             }
             else if (!L || L.answers === 0) {
-                sendAnswer(out.result, out.model, out.lastStep, out.sessionId, out.codexUsage);
+                sendAnswer(out.result, out.model, out.lastStep, out.sessionId, turn.engine === "grok" ? out.grokUsage : out.codexUsage);
             }
         };
         // A live turn shows each result when the CLI writes it (V1), after the folder's changes so far.
@@ -28030,7 +29939,7 @@ export function createBridge(opts = {}) {
                     releaseHop?.();
                 }
             };
-            const run = (m, text, onRes) => (turn.engine === "codex" ? (turn.web ? runCodexWeb(turn, m, text) : releaseHop ? runCodeHop(m, text) : runCodex(turn, m, text)) : runClaude(turn, m, text, onRes));
+            const run = (m, text, onRes) => (turn.engine === "codex" ? (turn.web ? runCodexWeb(turn, m, text) : releaseHop ? runCodeHop(m, text) : runCodex(turn, m, text)) : turn.engine === "grok" ? runGrok(turn, m, text) : runClaude(turn, m, text, onRes));
             let sessionId = resumeId || crypto.randomUUID();
             try {
                 await saveOutside();
@@ -28040,9 +29949,10 @@ export function createBridge(opts = {}) {
             }
             let out = await run({ sessionId, resume: Boolean(resumeId) }, resumeId ? prompt : `${freshPrompt}${webLimit}`, onResult);
             // A turn the bridge itself refused is not retried: a retry would hide the true reason and run Claude Code again after a safety refusal.
-            const claudeRetry = turn.engine !== "codex" && resumeId && (out.error || out.result?.num_turns === 0) && !out.apiKeyRefused && !out.bridgeRefused && !turn.closed && !turn.cancelRequested;
+            const claudeRetry = turn.engine === "claude" && resumeId && (out.error || out.result?.num_turns === 0) && !out.apiKeyRefused && !out.bridgeRefused && !turn.closed && !turn.cancelRequested;
             const codexRetry = turn.engine === "codex" && !!resumeId && out.resumeFailed === true && !turn.closed && !turn.cancelRequested;
-            if (claudeRetry || codexRetry) {
+            const grokRetry = turn.engine === "grok" && !!resumeId && out.resumeFailed === true && !turn.closed && !turn.cancelRequested;
+            if (claudeRetry || codexRetry || grokRetry) {
                 // The session is gone (different folder, cleaned up): start a new one with the thread as text.
                 sessionId = crypto.randomUUID();
                 out = await run({ sessionId, resume: false }, `${freshPrompt}${webLimit}`, onResult);
@@ -30227,6 +32137,7 @@ export function createBridge(opts = {}) {
             if (paired) {
                 recheckSavedFolder();
                 refreshCodexProbe();
+                refreshGrokProbe();
             }
             return json(res, 200, { bridge: "gilb-claude-code-bridge", version: BRIDGE_VERSION, build: BRIDGE_BUILD, billing: "claude-subscription", relay: true, codeTurns: true, ...(canOpenFolder() ? { openFolder: true } : {}), workspace: workspace !== null, ...(paired && !workspace && codeOff && savedFolder ? { codeModeOff: { reason: codeOff.reasonCode, message: codeOff.sentence, folderName: savedFolder.name } } : {}), codeMode: workspace ? (filesOnlyFor(accessMode) ? "files-only" : "full") : null, access: workspace ? accessMode : null, options: { ...(accessMode === "computer" && codePlatform !== "win32" ? { approvals: { mode: "sandboxed" } } : {}), ...(workspace ? { web: { search: true, fetch: "ask" } } : {}), models: [...MODEL_ALIASES], efforts: [...EFFORTS], delegateCoding: true, helpers: helperOptions(), images: { maxCount: IMAGE_MAX_COUNT, maxBytes: IMAGE_MAX_BYTES, types: [...IMAGE_TYPES] }, git: { save: true, push: true } }, // liveTurns is for a paired page only (like `update`): the unpaired hello stays the 0.3.22 answer (keepRoot S7). A page asks for `live: true` only when it is true, because an older bridge ignores `live` and runs a one-shot turn.
                 ...(hasSecret(req, origin) ? { styleApply: true, update: await updateHello(), ...(latestLimits ? { limits: latestLimits } : {}), ...(liveInputOn ? { liveTurns: true, toolClaims: true } : {}), ...(researchOff ? {} : { webHop: 1 }), handoffLocalTools: true, access: accessMode, accessChangeable: true, accessSource, ...(accessUnsaved ? { accessSaveFailed: true } : {}), engines: enginesHello(), crossCoder: crossCoderPairs() } : {}) });
@@ -30679,6 +32590,7 @@ export function createBridge(opts = {}) {
         closeListingDeadline = Date.now() + SNAPSHOT_CAP_MS;
         closeCapLogged = false;
         const probeStopped = stopCodexProbe().then(() => waitProbeDone());
+        const grokProbeStopped = stopGrokProbe().then(() => waitGrokProbeDone());
         const previewsClosed = closeAllPreviews();
         const stopChat = async (c) => {
             if (c.exitCode !== null || c.signalCode !== null)
@@ -30688,11 +32600,12 @@ export function createBridge(opts = {}) {
             // that ignores SIGTERM is gone when close() returns and still cannot hold close() longer than the budget.
             await withinListingBudget(Promise.all([killChild(c, env, { ...opts.platformOpts, graceMs: Math.min(opts.killGraceMs ?? KILL_GRACE_MS, listingLeft()) }), gone]));
         };
-        // Two stops, side by side, one owner per child. liveChat holds only Claude chat children (added where claude is spawned) and codexLive only Codex children, so no
-        // pid is in both. A Codex child (also reachable through `turns`) is ended by stopCodexProcess, whose per-child job is shared, so it is signalled once. The Codex
-        // stop keeps its own bounds (CODEX_TREE_LIST_MS per read, the Codex grace); main's listing budget governs the Claude path and killAllTracked.
-        // codexLive still holds a child whose turn already dropped turn.child. Close waits until those pids are gone.
-        const stopped = Promise.all([...turns.values()].map((t) => stopChild(t.child)).concat([...liveGroups.values()].map((c) => stopChild(c)), [...codexLive].map((c) => stopCodexProcess(c, codexKillOpts())), [...liveChat].map(stopChat))).then(() => killAllTracked()).then(() => previewsClosed).then(() => probeStopped).then(() => endGitSaves());
+        // Two stops, side by side, one owner per child. liveChat holds only Claude chat children (added where claude is spawned), codexLive only Codex children and
+        // grokLive only Grok children, so no pid is in two of those sets. A Codex child (also reachable through `turns`) is ended by stopCodexProcess, whose per-child
+        // job is shared, so it is signalled once. A Grok child is ended by endGrokChild (session/cancel when the turn still has a handle, otherwise SIGTERM, then SIGKILL).
+        // The Codex stop keeps its own bounds (CODEX_TREE_LIST_MS per read, the Codex grace); main's listing budget governs the Claude path and killAllTracked.
+        // codexLive and grokLive still hold a child whose turn already dropped turn.child. Close waits until those pids are gone.
+        const stopped = Promise.all([...turns.values()].map((t) => stopChild(t.child)).concat([...liveGroups.values()].map((c) => stopChild(c)), [...codexLive].map((c) => stopCodexProcess(c, codexKillOpts())), [...grokLive].map((c) => endGrokChild(c)), [...liveChat].map(stopChat))).then(() => killAllTracked()).then(() => previewsClosed).then(() => probeStopped).then(() => grokProbeStopped).then(() => endGitSaves());
         return stopped.then(() => new Promise((resolve) => {
             // The children are dead by now, so a response still open belongs to a dead turn. server.close() closes only the connections that are idle
             // at the moment it is called, so close those first, and give a response that is finishing its last write a short grace before cutting the rest.
@@ -30769,8 +32682,9 @@ export function createBridge(opts = {}) {
                         sweepLeftovers().then(() => resolve(port), () => resolve(port));
                         recordLockStart();
                         void winAdmin(); // S-WIN2d-8a: asked once, off the start-up path
-                        // Hello never waits for this. It asks Codex, once, who is signed in and which models it has.
+                        // Hello never waits for this. It asks Codex and Grok, once, who is signed in and which models each has.
                         startCodexProbe();
+                        startGrokProbe();
                     });
                 });
             }
@@ -30801,6 +32715,21 @@ export function createBridge(opts = {}) {
                 const seen = c[CODEX_TREE]?.seen;
                 if (seen)
                     codexSeen.push(seen);
+            }
+            // Grok children (turn, hand-off, probe), the same last resort. This runs before the process-list read, so a missing list still ends them.
+            for (const c of grokLive) {
+                if (c.pid === undefined || c.exitCode !== null || c.signalCode !== null)
+                    continue;
+                if (platform !== "win32") {
+                    try {
+                        process.kill(-c.pid, "SIGKILL");
+                    }
+                    catch { /* gone */ }
+                }
+                try {
+                    c.kill("SIGKILL");
+                }
+                catch { /* gone */ }
             }
             const rows = (opts.procListSync ?? (() => listProcsSync(platform)))();
             if (!rows)
@@ -30871,6 +32800,9 @@ export function parseCli(argv) {
         modes,
         claude: val("--claude"),
         codex: val("--codex"),
+        grok: val("--grok"),
+        /** `--grok-any-model`: hidden from the usage line. Tests and measured runs may use a model below Grok 5. */
+        grokAnyModel: argv.includes("--grok-any-model"),
         port: val("--port") === undefined ? undefined : Number(val("--port")),
         allowOrigins: valAll("--allow-origin"),
         allowOrigin: val("--allow-origin"),
@@ -30899,6 +32831,16 @@ export function parseCli(argv) {
  */
 export function codexBinOption(cli) {
     return { codexBin: cli.codex ?? "codex" };
+}
+/**
+ * The Grok binary the command line passes into {@link createBridge}.
+ * No `--grok` flag means the name `grok`, so a bridge started from the command line always looks for Grok.
+ * `createBridge` itself does not: it uses Grok only when `grokBin` is a non-empty string.
+ * @param cli The object {@link parseCli} returned.
+ * @returns The `grokBin` option.
+ */
+export function grokBinOption(cli) {
+    return { grokBin: cli.grok ?? "grok" };
 }
 const xmlEsc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 /** The LaunchAgent plist text. Absolute node and bridge paths, the PATH that finds `claude`, always on, one log file. */
@@ -31006,13 +32948,15 @@ const serviceFiles = (opts, home, platform = process.platform) => {
 };
 /** Today's refusal when `claude` cannot be found. Kept as its own sentence so a computer with no Codex still sees it unchanged. */
 const CLAUDE_NOT_FOUND_INSTALL = "Claude Code (`claude`) was not found. Install it and run `claude auth login`, then run --install again.";
-/** The arguments `--install` records. `--codex` sits after `--claude` when that binary was found, and is left out when it was not. */
-function serviceEngineArgs(port, stateDir, claudeBin, codexBin, extraOrigins, workspace) {
+/** The arguments `--install` records. `--codex` and `--grok` sit after `--claude` when that binary was found, and are left out when it was not. */
+function serviceEngineArgs(port, stateDir, claudeBin, codexBin, extraOrigins, workspace, grokBin = null) {
     const args = ["--port", String(port)];
     if (claudeBin)
         args.push("--claude", claudeBin);
     if (codexBin)
         args.push("--codex", codexBin);
+    if (grokBin)
+        args.push("--grok", grokBin);
     args.push("--state-dir", stateDir);
     for (const origin of extraOrigins)
         args.push("--allow-origin", origin);
@@ -31022,14 +32966,17 @@ function serviceEngineArgs(port, stateDir, claudeBin, codexBin, extraOrigins, wo
 }
 /**
  * Billing lines of an install message. The Claude line stays the sentence `--install` has always printed.
- * A ChatGPT line is added only when Codex passed. A Claude that did not pass is named in one sentence.
+ * A ChatGPT line is added only when Codex passed. A Grok line is added only when Grok passed.
+ * A Claude that did not pass is named in one sentence. The fourth argument defaults to false, so a caller that omits it prints the same lines as before.
  */
-function installBillingBlock(claudeReady, codexPlan, claudeReason) {
+function installBillingBlock(claudeReady, codexPlan, claudeReason, grokReady = false) {
     const lines = [];
     if (claudeReady)
         lines.push("  Billing: Claude subscription (checked at every start; never an API key)");
     if (codexPlan !== undefined)
         lines.push(`  Billing: ${codexBillingLine(codexPlan)}`);
+    if (grokReady)
+        lines.push("  Billing: the person's Grok subscription");
     if (claudeReason)
         lines.push(`  Claude Code is not ready on this computer: ${firstReasonSentence(claudeReason)}`);
     return lines.join("\n");
@@ -31055,8 +33002,38 @@ async function codexInstallFacts(opts, deps, platform) {
     return { path: found, check };
 }
 /**
- * `--install`: checks Claude Code first, then Codex. It installs when at least one is ready.
- * A computer with no Codex, and a Claude check that fails, sees the same refusal as before.
+ * Where Grok is, and whether it is ready, for `--install`.
+ * A test that injects `check` and does not inject `checkGrok` gets "not installed" without a lookup and without a process.
+ * `capMs` set: wait at most that long. Past it, the path already found is kept and `unchecked` is set. `null`: wait for the check.
+ * @param opts The command line. `--grok` overrides the name `grok`.
+ * @param deps Service seams. The real command line sets neither Grok seam.
+ * @param platform `win32` or the platform this process is on.
+ */
+async function grokInstallFacts(opts, deps, platform, capMs) {
+    // A test that stubs only the Claude check must not touch Grok (this computer's `grok` would otherwise be found and probed).
+    if (deps.check !== undefined && deps.checkGrok === undefined) {
+        return { path: null, check: { ok: false, installed: false, reason: GROK_NOT_INSTALLED }, unchecked: false };
+    }
+    const name = opts.grok ?? "grok";
+    const plat = platform === "win32" ? "win32" : process.platform;
+    const lookupEnv = grokLookupEnv(deps.env, deps.home, plat);
+    const found = deps.resolveGrok ? deps.resolveGrok(name, lookupEnv, deps.home, plat) : resolveCodexBin(name, lookupEnv, deps.home, plat, deps.nodePath);
+    const checker = deps.checkGrok ?? checkGrokReady;
+    const platformOpts = { platform: plat, home: deps.home, nodePath: deps.nodePath, ...(deps.files ? { files: deps.files } : {}) };
+    const pending = checker(found ?? name, deps.env, platformOpts, opts.grokAnyModel === true, opts.stateDir);
+    if (capMs === null)
+        return { path: found, check: await pending, unchecked: false };
+    const check = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve("timeout"), capMs);
+        pending.then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
+    });
+    if (check === "timeout")
+        return { path: found, check: { ok: false, installed: found !== null, reason: "Grok: not checked yet" }, unchecked: true };
+    return { path: found, check, unchecked: false };
+}
+/**
+ * `--install`: checks Claude Code first, then Codex, then Grok. It installs when at least one is ready.
+ * A computer with no Codex and no Grok, and a Claude check that fails, sees the same refusal as before.
  * deps: { launchctl, uid, home, nodePath, file, env, log }
  */
 export async function serviceInstall(opts, deps) {
@@ -31087,18 +33064,43 @@ export async function serviceInstall(opts, deps) {
             claudeReason = login.reason;
     }
     let codexPath = null;
+    let grokPath = null;
     // undefined: no ChatGPT billing line. null: Codex is ready and named no plan.
     let codexPlan;
+    let grokReady = false;
+    let grokUnchecked = false;
+    /** When Claude or Codex can already start the bridge, Grok is given this long and no more. */
+    const grokCap = deps.grokInstallCapMs ?? 20_000;
     if (claudeReason) {
         const codex = await codexInstallFacts(opts, deps, platform);
-        if (!codex.check.ok) {
-            // No Codex on this computer: the refusal is today's sentence, with nothing about Codex added.
-            if (!codex.check.installed)
+        const grok = await grokInstallFacts(opts, deps, platform, codex.check.ok ? grokCap : null);
+        if (!codex.check.ok && !grok.check.ok) {
+            // Neither Codex nor Grok on this computer: the refusal is today's sentence, with nothing about them added.
+            if (!codex.check.installed && !grok.check.installed)
                 return { ok: false, message: claudeBin ? `Not installed.\n${claudeReason}` : claudeReason };
-            return { ok: false, message: `Not installed.\nClaude Code: ${claudeReason}\nCodex: ${codex.check.reason}` };
+            const lines = [`Claude Code: ${claudeReason}`];
+            if (codex.check.installed)
+                lines.push(`Codex: ${codex.check.reason}`);
+            if (grok.check.installed && !grok.unchecked)
+                lines.push(`Grok: ${grok.check.reason}`);
+            return { ok: false, message: `Not installed.\n${lines.join("\n")}` };
         }
-        codexPath = codex.path;
-        codexPlan = codex.check.info.plan;
+        if (codex.check.ok) {
+            codexPath = codex.path;
+            codexPlan = codex.check.info.plan;
+        }
+        else if (codex.check.installed)
+            codexPath = codex.path;
+        if (grok.check.ok) {
+            grokPath = grok.path;
+            grokReady = true;
+        }
+        else if (grok.unchecked) {
+            grokPath = grok.path;
+            grokUnchecked = true;
+        }
+        else if (grok.check.installed)
+            grokPath = grok.path;
     }
     const port = opts.port ?? DEFAULT_PORT;
     // Persisted in the LaunchAgent: the origins the person allowed at install time (checked now, so a typo never installs).
@@ -31112,20 +33114,27 @@ export async function serviceInstall(opts, deps) {
     const accessBad = accessFlagProblem(opts.access);
     if (accessBad)
         return { ok: false, message: `Not installed.\n${accessBad}` };
-    // A passing Claude check looks up Codex only after those refusals, so a refused flag never starts Codex.
+    // A passing Claude check looks up Codex and Grok only after those refusals, so a refused flag never starts them.
     if (!claudeReason) {
         const codex = await codexInstallFacts(opts, deps, platform);
+        const grok = await grokInstallFacts(opts, deps, platform, grokCap);
         codexPath = codex.path;
         if (codex.check.ok)
             codexPlan = codex.check.info.plan;
+        grokPath = grok.path;
+        if (grok.check.ok)
+            grokReady = true;
+        else if (grok.unchecked)
+            grokUnchecked = true;
     }
-    const billingBlock = installBillingBlock(!claudeReason, codexPlan, claudeReason);
+    const billingBlock = installBillingBlock(!claudeReason, codexPlan, claudeReason, grokReady);
+    const grokNote = grokUnchecked ? "\n  Grok: not checked yet" : "";
     if (platform === "win32")
-        return installWindows(opts, deps, { claudeBin, codexBin: codexPath, port, extraOrigins, billingBlock });
+        return installWindows(opts, deps, { claudeBin, codexBin: codexPath, grokBin: grokPath, port, extraOrigins, billingBlock, grokNote });
     if (platform === "linux")
-        return installLinux(opts, deps, { claudeBin, codexBin: codexPath, port, extraOrigins, billingBlock });
+        return installLinux(opts, deps, { claudeBin, codexBin: codexPath, grokBin: grokPath, port, extraOrigins, billingBlock, grokNote });
     const f = serviceFiles(opts, home);
-    const args = serviceEngineArgs(port, f.stateDir, claudeBin, codexPath, extraOrigins, opts.workspace);
+    const args = serviceEngineArgs(port, f.stateDir, claudeBin, codexPath, extraOrigins, opts.workspace, grokPath);
     if (opts.noWeb)
         args.push("--no-web");
     if (opts.codexInstructions)
@@ -31176,7 +33185,7 @@ export async function serviceInstall(opts, deps) {
     return {
         ok: true,
         message: `Always-on bridge installed (${opts.label}). It starts when you log in and restarts if it stops.
-${billingBlock}
+${billingBlock}${grokNote}
   Log:     ${f.logFile}
   Get your pairing code:  node ${file} --code${flags}
   Check it:               node ${file} --status${flags}
@@ -31551,7 +33560,7 @@ async function installLinux(opts, deps, ctx) {
     const { home, nodePath, file, log } = deps;
     const systemctl = deps.systemctl ?? runSystemctlUser;
     const f = linuxServiceFiles(opts, home);
-    const args = serviceEngineArgs(ctx.port, f.stateDir, ctx.claudeBin, ctx.codexBin, ctx.extraOrigins, opts.workspace);
+    const args = serviceEngineArgs(ctx.port, f.stateDir, ctx.claudeBin, ctx.codexBin, ctx.extraOrigins, opts.workspace, ctx.grokBin);
     if (opts.noWeb)
         args.push("--no-web");
     if (opts.codexInstructions)
@@ -31619,7 +33628,7 @@ async function installLinux(opts, deps, ctx) {
         ok: true,
         message: `Always-on bridge installed (${opts.label}). It starts when you log in and restarts if it stops.
   ${answer}
-${ctx.billingBlock}
+${ctx.billingBlock}${ctx.grokNote}
   Log:     ${f.logFile}
   Get your pairing code:  node ${file} --code${flags}
   Check it:               node ${file} --status${flags}
@@ -31930,17 +33939,17 @@ function labelOnPort(f, sfs, label, port) {
 }
 async function installWindows(opts, deps, ctx) {
     const { home, nodePath, file, env } = deps;
-    const { claudeBin, codexBin, port, extraOrigins, billingBlock } = ctx;
+    const { claudeBin, codexBin, grokBin, port, extraOrigins, billingBlock } = ctx;
     const sfs = deps.sfs ?? realServiceFs;
     const exec = deps.exec ?? runExec;
     const { alive, sleep, now } = depsClock(deps);
     const hello = deps.hello ?? realHello;
     const f = serviceFilesWin(opts, home, "win32", env);
     // A % in a path would be expanded by Windows inside the command; refuse rather than start the wrong file.
-    const bad = [nodePath, file, claudeBin, codexBin, f.stateDir, f.launcher].filter((p) => typeof p === "string").find((p) => p.includes("%"));
+    const bad = [nodePath, file, claudeBin, codexBin, grokBin, f.stateDir, f.launcher].filter((p) => typeof p === "string").find((p) => p.includes("%"));
     if (bad)
         return { ok: false, message: `Not installed.\nThe path ${bad} contains a % sign, which Windows would expand inside the start-up command. Move the file to a folder without one.` };
-    const base = serviceEngineArgs(port, f.stateDir, claudeBin, codexBin, extraOrigins, opts.workspace);
+    const base = serviceEngineArgs(port, f.stateDir, claudeBin, codexBin, extraOrigins, opts.workspace, grokBin);
     if (opts.noWeb)
         base.push("--no-web");
     if (opts.codexInstructions)
@@ -32036,7 +34045,7 @@ async function installWindows(opts, deps, ctx) {
     return {
         ok: true,
         message: `Always-on bridge installed (${opts.label}). It starts when you log in and restarts if it stops.
-${billingBlock}
+${billingBlock}${ctx.grokNote}
   Log:     ${f.logFile}
   Get your pairing code:  node ${cmd} --code${flags}
   Check it:               node ${cmd} --status${flags}
@@ -32223,9 +34232,13 @@ export async function runSupervisor(cli, io = {}) {
             process.on(s, onSignal);
     const bridgeFile = io.file ?? fs.realpathSync(fileURLToPath(import.meta.url));
     const childArgs = ["--port", String(cli.port ?? DEFAULT_PORT), "--claude", cli.claude ?? "claude", "--state-dir", f.stateDir];
-    // --install records --codex when it found Codex. A supervisor started with --codex passes that path to the bridge it restarts.
+    // --install records --codex and --grok when it found them. A supervisor started with those flags passes them to the bridge it restarts.
     if (cli.codex)
         childArgs.push("--codex", cli.codex);
+    if (cli.grok)
+        childArgs.push("--grok", cli.grok);
+    if (cli.grokAnyModel)
+        childArgs.push("--grok-any-model");
     for (const o of cli.allowOrigins ?? [])
         childArgs.push("--allow-origin", o);
     if (cli.workspace)
@@ -32339,7 +34352,7 @@ async function main() {
     }
     const cli = parseCli(argv);
     if (cli.mode === "help") {
-        console.log(`Usage: node bridge.mjs [--port N] [--claude PATH] [--codex PATH] [--allow-origin ORIGIN]... [--state-dir DIR] [--workspace FOLDER] [--full-access] [--no-web] [--codex-instructions developer|base] [--diag [--diag-dump DIR]] [--access folder]
+        console.log(`Usage: node bridge.mjs [--port N] [--claude PATH] [--codex PATH] [--grok PATH] [--allow-origin ORIGIN]... [--state-dir DIR] [--workspace FOLDER] [--full-access] [--no-web] [--codex-instructions developer|base] [--diag [--diag-dump DIR]] [--access folder]
        node bridge.mjs --install | --uninstall | --status | --code | --unpair-all | --access-reset   (${process.platform === "win32" ? "Windows: starts at login with no window, through a per-user Run entry" : process.platform === "linux" ? "Linux: an always-on systemd user unit, no sudo" : "macOS: an always-on LaunchAgent"}; add --label L to use another label)
        node bridge.mjs --selftest   prints the build number and exits (the app's update uses it to check a new file)
        node bridge.mjs --rollback   puts the previous bridge file (kept as <file>.prev by an update) back; restart the bridge after it
@@ -32349,10 +34362,10 @@ async function main() {
         return;
     }
     // A misspelled option (--allow-orgin) must not be quietly ignored: the bridge would start without what the person asked for.
-    const KNOWN = new Set(["--port", "--claude", "--codex", "--allow-origin", "--state-dir", "--workspace", "--full-access", "--no-web", "--codex-instructions", "--diag", "--diag-dump", "--access", "--label", "--install", "--uninstall", "--status", "--code", "--unpair-all", "--access-reset", "--supervise", "--selftest", "--rollback", "--help", "-h"]);
+    const KNOWN = new Set(["--port", "--claude", "--codex", "--grok", "--grok-any-model", "--allow-origin", "--state-dir", "--workspace", "--full-access", "--no-web", "--codex-instructions", "--diag", "--diag-dump", "--access", "--label", "--install", "--uninstall", "--status", "--code", "--unpair-all", "--access-reset", "--supervise", "--selftest", "--rollback", "--help", "-h"]);
     const unknown = argv.filter((a) => a.startsWith("-") && !KNOWN.has(a.split("=")[0]));
     if (unknown.length > 0) {
-        console.error(`Unknown option: ${unknown.join(" ")}\nOptions: --port, --claude, --codex, --allow-origin, --state-dir, --workspace, --full-access, --no-web, --codex-instructions, --diag, --diag-dump, --access, --label, --install, --uninstall, --status, --code, --unpair-all, --access-reset, --selftest, --rollback, --help`);
+        console.error(`Unknown option: ${unknown.join(" ")}\nOptions: --port, --claude, --codex, --grok, --allow-origin, --state-dir, --workspace, --full-access, --no-web, --codex-instructions, --diag, --diag-dump, --access, --label, --install, --uninstall, --status, --code, --unpair-all, --access-reset, --selftest, --rollback, --help`);
         process.exit(2);
     }
     if (cli.codexInstructions !== undefined && cli.codexInstructions !== "developer" && cli.codexInstructions !== "base") {
@@ -32466,7 +34479,13 @@ async function main() {
     const login = await checkSubscriptionLogin(claudeBin);
     // Codex is checked even when Claude is ready, so the banner can name both. Claude stays first.
     const codexCheck = await checkCodexReady(cli.codex ?? "codex");
-    const decision = decideStart(login, codexCheck);
+    // A ready Claude or Codex must not wait on Grok. At login the network is often down, and a Grok check can take 70 s,
+    // which would hold every Claude and Codex chat. The lookup is the command only (no child). The probe createBridge
+    // starts in the background fills hello. Grok is awaited only when neither of the others is ready.
+    const skipGrok = login.ok || codexCheck.ok;
+    const grokCheck = skipGrok ? undefined : await checkGrokReady(cli.grok ?? "grok", process.env, {}, cli.grokAnyModel === true, f.stateDir);
+    const grokFound = skipGrok && grokCommandFound(cli.grok ?? "grok", process.env);
+    const decision = decideStart(login, codexCheck, grokCheck);
     if (!decision.start) {
         console.error(`\nThe bridge did not start.\n${decision.message}\n`);
         writeStatus({ ok: false, reason: String(decision.message).replace(/\s+/g, " ").trim() });
@@ -32476,7 +34495,7 @@ async function main() {
     // bind must not overwrite the running one's token or status). Readable by this user only. `--code` uses it.
     const controlToken = crypto.randomBytes(32).toString("hex");
     installCrashNet({ log: (l) => console.log(`  ${l}`), secrets: () => [controlToken] }); // one stray socket error must not end every running job
-    const bridge = createBridge({ port, claudeBin, ...codexBinOption(cli), ...(login.ok ? {} : { claudeNotReady: login.reason }), controlToken, allowedOrigins, pairingsFile: f.pairingsFile, workDir: path.join(f.stateDir, "work"), workspace, fullAccess: cli.fullAccess, workspaceFile: path.join(f.stateDir, "workspace.json"), label: cli.label, stateDir: f.stateDir, noWeb: cli.noWeb, ...(cli.codexInstructions ? { codexInstructions: cli.codexInstructions } : {}), diag: cli.diag, ...(cli.diagDump ? { diagDump: path.resolve(cli.diagDump) } : {}), log: (l) => console.log(`  ${l}`) });
+    const bridge = createBridge({ port, claudeBin, ...codexBinOption(cli), ...grokBinOption(cli), ...(cli.grokAnyModel ? { grokAnyModel: true } : {}), ...(login.ok ? {} : { claudeNotReady: login.reason }), controlToken, allowedOrigins, pairingsFile: f.pairingsFile, workDir: path.join(f.stateDir, "work"), workspace, fullAccess: cli.fullAccess, workspaceFile: path.join(f.stateDir, "workspace.json"), label: cli.label, stateDir: f.stateDir, noWeb: cli.noWeb, ...(cli.codexInstructions ? { codexInstructions: cli.codexInstructions } : {}), diag: cli.diag, ...(cli.diagDump ? { diagDump: path.resolve(cli.diagDump) } : {}), log: (l) => console.log(`  ${l}`) });
     try {
         await bridge.start();
     }
@@ -32524,15 +34543,27 @@ async function main() {
         : codexCheck.installed
             ? `  Codex: not ready (${firstReasonSentence(codexCheck.reason)})`
             : "  Codex: not installed";
+    // The word is `grok`, not the path: the banner must not name where the binary sits.
+    // Skipped check: the command was found, or it was not. A finished check keeps the three lines it had.
+    const grokLine = grokCheck
+        ? (grokCheck.ok
+            ? `  Grok: your own \`grok\` ${grokCheck.info.version}; chat turns only, billed to the person's Grok subscription`
+            : grokCheck.installed
+                ? `  Grok: not ready (${firstReasonSentence(grokCheck.reason)})`
+                : "  Grok: not installed")
+        : grokFound
+            ? "  Grok: checking in the background"
+            : "  Grok: not installed";
     const billingText = decision.billingLines.map((line) => `  Billing:      ${line}`).join("\n");
     writeStatus({ ok: true, port: bridge.port, billing: decision.billingLines.join("; ") });
     console.log(`
 Gilb Claude Code bridge
   Listening:    http://127.0.0.1:${bridge.port}  (this computer only)
 ${billingText}
-                API keys are removed from every Claude Code and Codex run; none is ever used.
+                API keys are removed from every Claude Code, Codex and Grok run; none is ever used.
 ${claudeLine}
 ${codexLine}
+${grokLine}
   Codex instructions: ${cli.codexInstructions === "base" ? "base" : cli.codexInstructions === "developer" ? "developer" : "developer (default)"}${cli.diag ? "\n  Diagnostics: on (diag turn-start / turn-end lines in the log)" : ""}
 ${bridge.access === "computer" ? `  ${platform === "win32" ? FULL_ACCESS_NOTICE_WINDOWS : FULL_ACCESS_NOTICE}\n` : cli.fullAccess ? `  ${FULL_ACCESS_SAVED_FOLDER_NOTICE}\n` : ""}${bridge.workspacePath ? `  Code folder:  ${bridge.workspacePath}  (${bridge.access === "computer" ? "the start folder of a code turn; full computer access is on" : platform === "win32" ? "a code turn may read and edit files only there; it cannot run commands on Windows" : "a code turn may read, edit and run commands only there"})\n` : ""}
   Allowed apps: ${allowedOrigins.join(", ")}
