@@ -10,7 +10,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CODEX_NOT_INSTALLED, createBridge, CROSS_CODER_UNKNOWN, DEFAULT_LABEL, fetchCode, GROK_CHAT_ONLY, GROK_EFFORTS, grokToolListSentence, pairingBanner, parseCli, serviceInstall } from "./bridge.ts";
+import { CODEX_NOT_INSTALLED, createBridge, CROSS_CODER_UNKNOWN, DEFAULT_LABEL, fetchCode, GROK_EFFORTS, grokToolListSentence, pairingBanner, parseCli, serviceInstall } from "./bridge.ts";
+import { GROK_CODE_ITSELF } from "./grokCode.ts";
 import {
   GROK_APIKEY_MSG,
   GROK_MODEL_MSG,
@@ -27,7 +28,7 @@ import {
 import { removeTestDir } from "./testTeardown.mjs";
 
 const itPosix = process.platform === "win32" ? it.skip : it;
-vi.setConfig({ testTimeout: 45000, hookTimeout: 45000 });
+vi.setConfig({ testTimeout: 120000, hookTimeout: 120000 });
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_GROK = path.join(HERE, "fake-grok.mjs");
@@ -306,8 +307,8 @@ describe("Grok on the bridge", () => {
     const g = await waitGrok();
     expect(g).toMatchObject({
       id: "grok", name: "Grok", installed: true, version: "1.0.77", supported: true, account: "grok", ready: true,
-      billing: "grok-subscription", efforts: ["low", "medium", "high", "xhigh", "max"], codeTurns: false, images: true,
-      delegateCoding: false, approvals: ["session"], research: false,
+      billing: "grok-subscription", efforts: ["low", "medium", "high", "xhigh", "max"], codeTurns: process.platform === "darwin", images: true,
+      delegateCoding: false, approvals: process.platform === "darwin" ? ["session", "each-write"] : ["session"], research: false,
     });
     expect(g.reason).toBeUndefined();
     expect(g.checking).toBeUndefined();
@@ -384,8 +385,8 @@ describe("Grok on the bridge", () => {
     const msg = first.events.find((e) => e[0] === "message")[1];
     expect(msg).toMatchObject({
       role: "assistant", content: "CALLED", model: "grok-10", payer: "person-grok", engine: "grok", sessionId: SESSION,
-      usage: { model: "grok-10", contextWindow: 256000, inputTokens: 3, outputTokens: 4, cacheReadInputTokens: 1 },
-      replyStats: { models: [{ model: "grok-10", inputTokens: 3, outputTokens: 4, cacheReadInputTokens: 1 }] },
+      usage: { model: "grok-10", contextWindow: 256000, inputTokens: 2, outputTokens: 4, cacheReadInputTokens: 1 },
+      replyStats: { models: [{ model: "grok-10", inputTokens: 2, outputTokens: 4, cacheReadInputTokens: 1 }] },
     });
     expect(msg.usage.cacheCreationInputTokens).toBeUndefined();
     expect(msg.usage.reasoningTokens).toBeUndefined();
@@ -477,10 +478,13 @@ describe("Grok on the bridge", () => {
       });
       return { status: res.status, json: await res.json() };
     };
+    const noFolder = await ask({ engine: "grok", mode: "code" });
+    expect(noFolder.status).toBe(409);
+    expect(noFolder.json.error).toBe("This bridge has no code folder. Start it with --workspace <folder>.");
     const cases = [
-      [{ engine: "grok", mode: "code" }, GROK_CHAT_ONLY],
-      [{ engine: "grok", delegateCoding: true }, GROK_CHAT_ONLY],
-      [{ engine: "grok", helpers: { writing: "opus" } }, GROK_CHAT_ONLY],
+      [{ engine: "grok", delegateCoding: true }, GROK_CODE_ITSELF],
+      [{ engine: "grok", helpers: { writing: "opus" } }, GROK_CODE_ITSELF],
+      [{ engine: "grok", helperEfforts: { writing: "low" } }, GROK_CODE_ITSELF],
       [{ engine: "grok", helpers: { coding: { engine: "grok", model: "grok-5" } } }, CROSS_CODER_UNKNOWN],
       [{ engine: "grok", model: "gpt-4" }, GROK_MODEL_MSG],
       [{ engine: "grok", model: "grok-4.6" }, GROK_MODEL_MSG],

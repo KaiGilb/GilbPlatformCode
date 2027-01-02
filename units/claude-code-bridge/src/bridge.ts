@@ -23,8 +23,9 @@
 //     GilbPlatform token ever reaches this process.
 //   * Claude Code's built-in tools (shell, files, web) are switched off for these turns.
 //   * A turn may name engine "codex" or engine "grok". Codex talks to the person's own Codex (`codex app-server`) on
-//     their ChatGPT sign-in. Grok talks to the person's own Grok (`grok agent`) on their Grok subscription, and answers
-//     in chat only. A turn that names no engine is Claude Code.
+//     their ChatGPT sign-in. Grok talks to the person's own Grok (`grok agent`) on their Grok subscription. A chat turn
+//     answers with the gilb tools only. A code turn, on this Mac, works in the chosen folder through the bridge's code
+//     tools, inside that folder's box. A turn that names no engine is Claude Code.
 //   * A hand-off to another agent (run_named_role, ask_agent_concept) runs as a NESTED turn of the same kind: the page
 //     opens it with `parentTurnId` (and `parentCallId` when it knows which call asked); it gets its own `claude -p` and
 //     its own MCP tool set, the same environment stripping, the same subscription check. One level only (a hand-off
@@ -69,7 +70,10 @@ import { APPLE_RUN_GRANT, APPLE_RUN_TOOL, appleRunDescription, appleRunSchema, r
 import { parseBriefArgs, BriefCopyGuard, RollingCopyGuard, checkPageAddress, sameSearchAddress, isForbiddenAddress, openPage, openPageInRun, PageStore, pageHtmlToText, checkFindings, FindingsSlot, saveFindingsReply, findingsForChat, OPEN_PAGE_TOOL, SAVE_FINDINGS_TOOL, RESEARCH_HOP_TOOLS, RESEARCH_TOOL_NAME, searchResultAddresses, pinnedLookup, BRIEF_LIMITS, briefText, briefFold, BRIEF_FULL_TEXT, BRIEF_COPY_MAX_HASHES, PAGES_PER_RUN, FINDINGS_NOTE, FINDINGS_MAX } from "./researchWeb.js";
 import type { OpenPageDeps, ResearchBrief } from "./researchWeb.js";
 import { CODEX_WEB_SERVER, CODEX_DISABLE_FEATURES, CODEX_WEB_VERSION_PREFIX, codexWebExecArgs, codexWebHookCommand, codexWebHookDecision, codexWebHookMain, codexWebReader, codexWebVersionOk, codexWebFeaturesOk, codexWebArgsFrom, codexExecArgs, codexOwnSetupFiles, codexResearchOwnSetupRefusal, codexStoredAuthMode, codexStoredApiKey, parseCodexFeatureNames, readHookLog, tomlString, tomlStringArray } from "./codexWeb.js";
-import { probeGrok, runGrokTurn, cancelGrokTurn, prepareGrokHome, chooseGrokModel, grokModelAllowed, GROK_NOT_INSTALLED, GROK_NO_MODEL_MSG, GROK_WINDOWS_MSG, GROK_NO_ANSWER_MSG, GROK_MODEL_MSG, GROK_TOO_OLD, GROK_APIKEY_MSG, GROK_NONE_MSG, GROK_UNREADABLE_MSG, GROK_IDLE_MS, GROK_TURN_MAX_MS } from "./grokEngine.js";
+import { probeGrok, runGrokTurn, cancelGrokTurn, prepareGrokHome, chooseGrokModel, grokModelAllowed, grokAuthPath, GROK_NOT_INSTALLED, GROK_NO_MODEL_MSG, GROK_WINDOWS_MSG, GROK_NO_ANSWER_MSG, GROK_MODEL_MSG, GROK_TOO_OLD, GROK_APIKEY_MSG, GROK_NONE_MSG, GROK_UNREADABLE_MSG, GROK_IDLE_MS, GROK_TURN_MAX_MS } from "./grokEngine.js";
+import { openCodeTurn, selfTest, describeCodeTools, BOX_UNAVAILABLE, realPath as boxRealPath } from "./codeBox.js";
+import type { CodeTurn, BoxProfileInput, SelfTestResult } from "./codeBox.js";
+import { GROK_CODE_ITSELF, GROK_CODE_ENDED, GROK_CODE_TOOLS, grokBoxFailureIsSystemic, grokCodeAddedText, grokCodeChanges, grokCodeGuard, grokCodeCard, grokCodeSummary } from "./grokCode.js";
 import type { HookLogRecord, HopProgress } from "./codexWeb.js";
 import { createNonceCache, relayWindowCheck, relayProof, releaseFor } from "./releaseAuthority.js";
 import type { ReleasePairing, ReleaseReq, ReleaseResult, ReleaseWho } from "./releaseAuthority.js";
@@ -231,6 +235,12 @@ interface Turn {
   hopQueue?: Turn[];
   /** S-FREE-4a: one promise per code hand-off that has not finished (its walk after the run included). The turn's end waits on them. */
   hopRuns?: Set<Promise<void>>;
+  /** Grok code turn: the locked box its commands run in. Absent on a chat turn and on every other engine. */
+  grokBox?: CodeTurn;
+  /** Set when this turn will take no new code-tool call (Stop, the end, a closed page, the bridge closing). */
+  grokCodeClosed?: boolean;
+  /** One close of the box, shared by Stop and the turn's own end. */
+  grokBoxClosing?: Promise<void>;
 }
 /** What one research web turn holds: the addresses its searches returned, the pages it opened, the findings it saved, and what waits for an address. */
 interface WebRun {
@@ -629,7 +639,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.11.1";
+export const BRIDGE_BUILD = "0.12.0";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -10981,10 +10991,13 @@ function codexBlockedItem(params: Record<string, unknown>, allowCode = false): s
 }
 
 /**
- * Token use for a Grok message. The context window is the model's own figure. Counts are copied as Grok sent them.
- * A missing window, or a model name the page cannot show, leaves the whole object out. Nothing is invented.
+ * Token use for a Grok message. The context window is the model's own figure.
+ * Grok's inputTokens already includes cachedReadTokens (measured: input 19036 with cached 18944, and total = input + output).
+ * The page adds the input counts, so the fresh part is sent as inputTokens, the same way {@link codexTurnUsage} does.
+ * A cached count larger than the input leaves the whole object out. A missing window, or a model name the page cannot show, does too.
+ * When only one of the two counts is present, that one is sent and the other is not invented.
  */
-function grokTurnUsage(usage: { inputTokens?: number; outputTokens?: number; cachedReadTokens?: number } | undefined, model: string, contextTokens: number | undefined): TurnUsage | undefined {
+export function grokTurnUsage(usage: { inputTokens?: number; outputTokens?: number; cachedReadTokens?: number } | undefined, model: string, contextTokens: number | undefined): TurnUsage | undefined {
   if (typeof contextTokens !== "number" || !Number.isInteger(contextTokens) || contextTokens < 0 || contextTokens > USAGE_MAX) return undefined;
   if (!REPLY_MODEL_ID.test(model)) return undefined;
   const out: TurnUsage = { model, contextWindow: contextTokens };
@@ -10992,7 +11005,8 @@ function grokTurnUsage(usage: { inputTokens?: number; outputTokens?: number; cac
   const input = usageCount(usage.inputTokens);
   const output = usageCount(usage.outputTokens);
   const cache = usageCount(usage.cachedReadTokens);
-  if (input !== undefined) out.inputTokens = input;
+  if (input !== undefined && cache !== undefined && cache > input) return undefined;
+  if (input !== undefined) out.inputTokens = cache !== undefined ? input - cache : input;
   if (output !== undefined) out.outputTokens = output;
   if (cache !== undefined) out.cacheReadInputTokens = cache;
   return out;
@@ -11047,9 +11061,18 @@ function rpcMessage(error: unknown): string {
   return typeof message === "string" && message.trim() ? codexNoPaths(message.slice(0, 300)) : "the request failed";
 }
 
-/** The page's system text, the Codex chat sentences, then Grok's own sentence about gilb tools, then this chat's tool names. */
-function grokSystemText(system: string, mainTurn: boolean, handOffTurn: boolean, toolNames: readonly string[] = []): string {
-  return `${codexDeveloperInstructions(system, {}, false, mainTurn, handOffTurn)}\n\n${GROK_TOOL_SENTENCE}${grokToolListSentence(toolNames)}`;
+/**
+ * The page's system text, then what this Grok turn is told, then Grok's own sentence about gilb tools, then this chat's tool names.
+ * A chat turn (no `code`) keeps the Codex chat sentences. A code turn is told the code tools by the names it must call, the shared
+ * sentences Codex gets, and that the folder's box does not widen. Nothing in the code text names a tool Grok is not given.
+ */
+function grokSystemText(system: string, mainTurn: boolean, handOffTurn: boolean, toolNames: readonly string[] = [], code?: { preview: string; noProject: boolean }): string {
+  if (!code) return `${codexDeveloperInstructions(system, {}, false, mainTurn, handOffTurn)}\n\n${GROK_TOOL_SENTENCE}${grokToolListSentence(toolNames)}`;
+  const standards = mainTurn ? CODER_STANDARDS_MAIN_SENTENCE : handOffTurn ? CODEX_HOP_STANDARDS_SENTENCE : CODER_STANDARDS_SENTENCE;
+  const handoff = handOffTurn ? `${CODEX_HOP_CODE_SENTENCE} ${CODEX_AGENT_DEPTH_SENTENCE}` : mainTurn ? CODEX_MAIN_HANDOFF_SENTENCE : "";
+  const added = grokCodeAddedText({ standards, git: GIT_SENTENCE, appFolder: code.noProject ? APP_FOLDER_SENTENCE : "", preview: code.preview, handoff });
+  const page = toolNames.filter((n) => !(GROK_CODE_TOOLS as readonly string[]).includes(n));
+  return `${system}\n\n${added}\n\n${GROK_TOOL_SENTENCE}${grokToolListSentence([...GROK_CODE_TOOLS, ...page])}`;
 }
 
 /** The page's system text, a blank line, then the one sentence every Codex chat turn carries. */
@@ -11402,7 +11425,7 @@ const CODEX_CHILD = Symbol("codexChild");
 const codexStopJobs = new WeakMap<ChildProcess, Promise<void>>();
 /** Marks a Grok chat or probe child. Stop asks the turn to send session/cancel and does not signal the process from here. */
 const GROK_CHILD = Symbol("grokChild");
-const grokHolds = new WeakMap<ChildProcess, { current: { cancel(): void; sessionId: string | null; pid: number | null } | null }>();
+const grokHolds = new WeakMap<ChildProcess, { current: { cancel(): void; sessionId: string | null; pid: number | null; touch?: () => void } | null }>();
 
 function childGone(child: ChildProcess): boolean {
   return child.exitCode !== null || child.signalCode !== null;
@@ -13602,6 +13625,8 @@ export interface BridgeOptions {
   pathPlatform?: string | undefined;
   /** TEST-ONLY, undocumented: called in a code turn right after the last folder check and right before the child starts (tests swap the folder here). */
   beforeSpawn?: (() => void) | undefined;
+  /** TEST-ONLY, undocumented: the box self-test for a Grok code turn. Production calls selfTest. A systemic failure is kept and hello says code turns are off. */
+  grokSelfTest?: ((input: BoxProfileInput) => Promise<SelfTestResult>) | undefined;
   /** TEST-ONLY, undocumented: called in runClaude after the no-folder check and before the folder is compared again (tests swap the folder here, so this check is the one that refuses). */
   beforeRecheck?: (() => void) | undefined;
   /** TEST-ONLY, undocumented: called in a project create right after the folder is made and right before its .npmrc is written (tests plant a file or a symlink, or make the folder read-only, here). */
@@ -14608,7 +14633,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     const codex = turn.engine === "codex";
     const grok = turn.engine === "grok";
     // The dump and the log get a placeholder where the text sent has the folder's full path; sysLen stays the length of what is sent.
-    const textWith = (preview: string) => grok ? grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web, turn.tools.map((t) => t.name)) : codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
+    const textWith = (preview: string) => grok ? grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web, turn.tools.map((t) => t.name), turn.code ? { preview, noProject: !turn.proj } : undefined) : codex ? codexDeveloperInstructions(turn.system, turn.helpers, turn.code, !turn.parent && !turn.web, !!turn.parent && !turn.web, { preview, noProject: !turn.proj, winNpm: codePlatform === "win32" && turn.code, noTemp: codePlatform === "win32", macBrowser: codePlatform === "darwin", ...(turn.code ? { vendorPlatform: codePlatform } : {}) }) : turn.code ? turn.system : [turn.system, ...helperSentences(turn.helpers)].join("\n\n");
     const text = textWith(previewFor(turn, "<project folder>"));
     const sentLen = textWith(previewFor(turn)).length;
     const instr = grok ? "grok-system" : codex ? (turn.web ? "web-hop" : codexBase ? "base" : "developer") : "claude-system";
@@ -14662,8 +14687,10 @@ export function createBridge(opts: BridgeOptions = {}) {
   const stopChild = async (c: ChildProcess | null | undefined): Promise<void> => {
     if (c && (c as unknown as Record<symbol, true | undefined>)[CODEX_CHILD]) return stopCodexProcess(c, codexKillOpts());
     if (c && (c as unknown as Record<symbol, true | undefined>)[GROK_CHILD]) {
+      const mapped = grokTurnByChild.get(c);
+      if (mapped) await closeGrokBox(mapped);
       const hold = grokHolds.get(c);
-      if (hold?.current) void cancelGrokTurn(hold.current);
+      if (hold?.current) await cancelGrokTurn(hold.current);
       return;
     }
     const tr = c?.pid !== undefined ? tracks.get(c.pid) : undefined;
@@ -14946,6 +14973,11 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (!rows) return "The bridge could not check that every process of the turn has ended, so nothing was saved.";
     const alive = new Set(stillMatching(entries, rows));
     for (const root of [...pids, ...entries.map(([p]) => p)]) for (const d of descendantsOf(rows, root)) if (d.pid !== process.pid) alive.add(d.pid);
+    // A box supervisor is a child of the bridge, not of the grok process, so it is not in a reap and not under the grok pid. It is on this list.
+    for (const p of pids) {
+      if (reapsOf.has(p)) continue;
+      if (p > 1 && p !== process.pid && pidAliveNow(p)) alive.add(p);
+    }
     return alive.size > 0 ? `A process the turn started is still running (${alive.size}), so nothing was saved; it could change the repo while git runs.` : null;
   }
 
@@ -15291,12 +15323,15 @@ export function createBridge(opts: BridgeOptions = {}) {
   /** The tools this turn's MCP server lists (what `tools/list` answers, and what the `--diag` start line names). */
   function servedTools(turn: Turn, asHelper: boolean, askingTurn: boolean): Array<{ name: string; [k: string]: unknown }> {
     if (turn.web) return RESEARCH_HOP_TOOLS.map((t) => ({ name: t.name }));
+    const grokCodeNow = turn.engine === "grok" && turn.code;
+    const codeListed = grokCodeNow ? describeCodeTools() : [];
     return [
-          ...turn.tools.filter((t: ToolSpec) => !(asHelper && t.name === HELPER_TOOL_NAME) && !(settingTurn(turn) && (t.name === REQUEST_SETTING_TOOL || t.name === RENDER_PDF_TOOL || t.name === APPLE_RUN_TOOL)) && !(actionTurn(turn) && ACTION_TOOL_NAMES.includes(t.name))).map((t: ToolSpec) => ({
+          ...turn.tools.filter((t: ToolSpec) => !(grokCodeNow && (GROK_CODE_TOOLS as readonly string[]).includes(t.name)) && !(asHelper && t.name === HELPER_TOOL_NAME) && !(settingTurn(turn) && (t.name === REQUEST_SETTING_TOOL || t.name === RENDER_PDF_TOOL || t.name === APPLE_RUN_TOOL)) && !(actionTurn(turn) && ACTION_TOOL_NAMES.includes(t.name))).map((t: ToolSpec) => ({
             name: t.name,
             description: t.description ?? "",
             inputSchema: t.inputSchema ?? { type: "object", properties: {} },
           })),
+          ...codeListed,
           ...(askingTurn ? [{ name: APPROVE_TOOL, description: "Permission prompt tool: decides whether Claude Code may run a tool.", inputSchema: approveSchema }] : []),
           ...(settingTurn(turn) ? [{ name: REQUEST_SETTING_TOOL, description: requestSettingDescription, inputSchema: requestSettingSchema }] : []),
           // 0.5.2: offered exactly where request_setting is (a sandboxed code turn in a project), because the bridge prints the PDF outside the sandbox where Chrome cannot run.
@@ -15337,7 +15372,8 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     if (method === "tools/call") {
       const name = params?.name;
-      if (name !== APPROVE_TOOL) diagCall(turn, name, params?.arguments ?? {}); // --diag: the bridge's own permission tool is not a call of the model
+      const grokCodeName = typeof name === "string" && (GROK_CODE_TOOLS as readonly string[]).includes(name);
+      if (name !== APPROVE_TOOL) diagCall(turn, name, grokCodeName ? undefined : (params?.arguments ?? {})); // --diag: the bridge's own permission tool is not a call of the model. A code tool is a name only: its arguments can be a path.
       // A helper's own server has no start_helper (one level only), and a name left in the turn's list is never relayed to the page.
       if (name === HELPER_TOOL_NAME && codexHelperTurn(turn)) {
         if (asHelper) return Promise.resolve(bad(-32602, `Unknown tool ${name}`));
@@ -15366,6 +15402,14 @@ export function createBridge(opts: BridgeOptions = {}) {
       if (actionTurn(turn) && (name === REQUEST_ACTION_TOOL || name === ACTION_STATUS_TOOL)) {
         const text = name === REQUEST_ACTION_TOOL ? requestActionFor(turn, params?.arguments) : actionStatusFor(turn, params?.arguments);
         return Promise.resolve(ok({ content: [{ type: "text", text: text.text }], isError: text.isError }));
+      }
+      // A code tool is answered here, on every engine. A Grok code turn runs it in the box. Anything else is told it is unknown, and it is never relayed to the page.
+      if (grokCodeName) {
+        if (turn.engine !== "grok" || !turn.code) return Promise.resolve(bad(-32602, `Unknown tool ${name}`));
+        return answerGrokCodeTool(turn, name, params?.arguments).then(
+          (r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }),
+          () => ok({ content: [{ type: "text", text: "The code tool could not answer." }], isError: true }),
+        );
       }
       if (!turn.tools.some((t: ToolSpec) => t.name === name)) return Promise.resolve(bad(-32602, `Unknown tool ${name}`));
       // The research brief: the bridge checks it, the person is shown exactly what would leave and says yes, and only then is the call relayed (marked, so a web turn may open for it).
@@ -17072,6 +17116,12 @@ export function createBridge(opts: BridgeOptions = {}) {
   let grokLaunchMemo: ClaudeLaunch | undefined;
   const grokWanted = typeof opts.grokBin === "string" && opts.grokBin.length > 0;
   const grokLive = new Set<ChildProcess>();
+  const grokTurnByChild = new WeakMap<ChildProcess, Turn>();
+  /** A systemic box failure. Hello keeps saying code turns are off until this bridge process ends. */
+  let grokBoxFail: string | null = null;
+  /** The one hello self-test. Close waits for it so a sandbox child is not left behind. */
+  let grokBoxHello: Promise<void> | null = null;
+  let grokBoxHelloStarted = false;
   const grokHomeDir = path.join(opts.stateDir ? path.resolve(opts.stateDir) : workDir, "grok-home");
   let grokHomeReady: { ok: true; profilePath: string } | { ok: false } | null = null;
   const ensureGrokHome = (): { ok: true; profilePath: string } | { ok: false } => {
@@ -17102,11 +17152,13 @@ export function createBridge(opts: BridgeOptions = {}) {
     grokLive.add(child);
     child.on("exit", () => { grokLive.delete(child); });
   };
-  /** session/cancel when the turn has a handle; otherwise SIGTERM. Then wait, then SIGKILL. A probe child has no handle. */
+  /** The box first (no new call, then every process it started), then session/cancel. A probe child has no box and no handle: SIGTERM, then SIGKILL. */
   const endGrokChild = async (c: ChildProcess): Promise<void> => {
+    const mapped = grokTurnByChild.get(c);
+    if (mapped) await closeGrokBox(mapped);
     if (childGone(c)) return;
     const hold = grokHolds.get(c);
-    if (hold?.current) void cancelGrokTurn(hold.current);
+    if (hold?.current) await cancelGrokTurn(hold.current);
     else {
       const pid = c.pid;
       if (pid !== undefined && platform !== "win32") { try { process.kill(-pid, "SIGTERM"); } catch { /* gone */ } }
@@ -17140,6 +17192,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     const next: GrokProbeCache = { installed: s.installed, version: s.version, supported: s.supported, account, models, at: now() };
     if (reason) next.reason = reason;
     grokCache = next;
+    startGrokBoxHello();
   };
   async function runGrokProbeBody(gen: number): Promise<void> {
     const stale = () => gen !== grokProbeGen || bridgeClosing;
@@ -17215,10 +17268,12 @@ export function createBridge(opts: BridgeOptions = {}) {
     const account = grokWanted ? (c?.account ?? "unknown") : "unknown";
     const models = grokWanted ? (c?.models ?? []) : [];
     const ready = installed && supported && account === "grok" && models.some((m) => m.default);
+    // Code turns need a ready Grok on this Mac, and no kept systemic failure. Hello does not wait for the self-test: until it fails, this stays true.
+    const codeReady = ready && !c?.reason && codePlatform === "darwin" && grokBoxFail === null;
     const grok: Record<string, unknown> = {
       id: "grok", name: "Grok", installed, version: grokWanted ? (c?.version ?? null) : null, supported, account,
       ready, billing: "grok-subscription", models, efforts: [...GROK_EFFORTS],
-      codeTurns: false, images: ready, delegateCoding: false, approvals: ["session"], research: false,
+      codeTurns: codeReady, images: ready, delegateCoding: false, approvals: codeReady ? ["session", "each-write"] : ["session"], research: false,
     };
     if (grokWanted && grokChecking) grok.checking = true;
     if (!grokWanted) grok.reason = GROK_NOT_INSTALLED;
@@ -17298,77 +17353,275 @@ export function createBridge(opts: BridgeOptions = {}) {
     return withCodexNotes(out, [...g.notes, ...notes, ...askNotes]);
   }
 
+  function grokControlChar(s: string): boolean {
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c <= 31 || c === 127) return true;
+    }
+    return false;
+  }
+  /** True when `child` is `parent` or a path inside it. */
+  function grokHoldsPath(parent: string, child: string): boolean {
+    return child === parent || child.startsWith(parent + path.sep);
+  }
+  /** A deny place the box can be given. Odd characters and a path that does not resolve are left out, so one bad name does not refuse every folder. */
+  function grokResolved(raw: string): string | null {
+    if (typeof raw !== "string" || raw.length === 0 || grokControlChar(raw)) return null;
+    const real = boxRealPath(raw);
+    if (!real || grokControlChar(real)) return null;
+    return real;
+  }
   /**
-   * One Grok chat turn. The child runs in the bridge's own work folder, never in the person's project.
-   * Stop, a closed page and the bridge's close all end it: session/cancel first, then the process.
+   * What the box is given for this folder. An ancestor deny that would make the box refuse a folder Codex accepts is left out.
+   * A deny Codex itself refuses the folder for (the folder sits in a secret place) is kept, so the box says so in its own words.
+   */
+  function grokBoxInput(folder: string): BoxProfileInput | { refused: string } {
+    const tempDir = prepareCodexCommandTemp(folder, log);
+    if (!tempDir) return { refused: "The temporary folder has to be inside the project folder." };
+    const homes = [...new Set([os.homedir(), home])];
+    const readRaw: string[] = [];
+    for (const h of homes) {
+      readRaw.push(...credentialPlaces(h, codePlatform, envGet(env, "CLAUDE_CONFIG_DIR") ?? ""));
+      readRaw.push(...protectedPlaces(h, opts.extraProtected ?? []));
+      readRaw.push(...bridgeLogPlaces(h, codePlatform, opts.label ?? DEFAULT_LABEL, env));
+      readRaw.push(path.join(h, ".grok"));
+      for (const name of codexExtraDeny(codePlatform)) readRaw.push(path.join(h, name));
+    }
+    const grokHomeEnv = envGet(env, "GROK_HOME");
+    if (grokHomeEnv) readRaw.push(grokHomeEnv);
+    readRaw.push(grokAuthPath(env, home), path.join(os.homedir(), ".grok"), grokHomeDir, ...stateProtected, ...(opts.extraDenyRead ?? []));
+    let codexFolderRefuse = false;
+    try {
+      const profile = codexProfileFor(folder);
+      codexFolderRefuse = "refused" in profile && profile.refused === CODEX_PROFILE_FOLDER_MSG;
+    } catch { /* not a folder refusal: an ancestor deny is dropped, as when Codex accepts the folder */ }
+    const denyRead: string[] = [];
+    for (const raw of readRaw) {
+      const real = grokResolved(raw);
+      if (!real) continue;
+      if (grokHoldsPath(real, folder) && !codexFolderRefuse) continue;
+      denyRead.push(real);
+    }
+    const denyWrite: string[] = [];
+    for (const raw of [...stateProtected, ...grantStoreDeny]) {
+      const real = grokResolved(raw);
+      if (!real || grokHoldsPath(real, folder)) continue;
+      denyWrite.push(real);
+    }
+    return { folder, tempDir, cacheDir: path.join(folder, ".npm-cache"), denyRead, denyWrite, denyLocalPorts: grokDenyPorts(), platform: codePlatform };
+  }
+  /** The box's own check for this folder. Does not open a box. A systemic failure is kept. */
+  async function grokCodeAdmit(scope: { path: string }): Promise<{ ok: true; input: BoxProfileInput } | { ok: false; reason: string }> {
+    if (codePlatform !== "darwin") return { ok: false, reason: BOX_UNAVAILABLE };
+    if (grokBoxFail) return { ok: false, reason: grokBoxFail };
+    if (grokBoxHello) await grokBoxHello;
+    if (grokBoxFail) return { ok: false, reason: grokBoxFail };
+    const folder = resolveThroughLinks(scope.path);
+    const built = grokBoxInput(folder);
+    if ("refused" in built) return { ok: false, reason: built.refused };
+    const run = opts.grokSelfTest ?? selfTest;
+    let result: SelfTestResult;
+    try { result = await run(built); } catch { result = { ok: false, reason: "The box could not finish its check." }; }
+    if (!result.ok) {
+      if (grokBoxFailureIsSystemic(result.reason)) grokBoxFail = result.reason;
+      return { ok: false, reason: result.reason };
+    }
+    return { ok: true, input: built };
+  }
+  /** Once a ready Grok has been seen. The sample is not the person's folder, and it is removed when the check ends. */
+  function startGrokBoxHello(): void {
+    if (grokBoxHelloStarted || codePlatform !== "darwin" || grokBoxFail || bridgeClosing) return;
+    const c = grokCache;
+    if (!c || !c.installed || !c.supported || c.account !== "grok" || c.reason || !c.models.some((m) => m.default)) return;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return;
+    grokBoxHelloStarted = true;
+    grokBoxHello = (async () => {
+      let sample = "";
+      try {
+        sample = fs.mkdtempSync(path.join(os.tmpdir(), "grok-box-hello-"));
+        const folder = path.join(sample, "app");
+        fs.mkdirSync(path.join(folder, ".npm-cache", "tmp"), { recursive: true, mode: 0o700 });
+        const deny = boxRealPath(path.join(os.homedir(), ".ssh")) ?? boxRealPath(path.join(os.homedir(), ".grok"));
+        const input: BoxProfileInput = {
+          folder, tempDir: path.join(folder, ".npm-cache", "tmp"), cacheDir: path.join(folder, ".npm-cache"),
+          denyRead: deny ? [deny] : [], denyWrite: [], denyLocalPorts: [port], platform: codePlatform,
+        };
+        const run = opts.grokSelfTest ?? selfTest;
+        const result = await run(input);
+        if (!result.ok && grokBoxFailureIsSystemic(result.reason)) grokBoxFail = result.reason;
+      } catch {
+        if (!grokBoxFail) grokBoxFail = "The box could not finish its check.";
+      } finally {
+        if (sample) { try { fs.rmSync(sample, { recursive: true, force: true }); } catch { /* already gone */ } }
+      }
+    })();
+  }
+  function noteCodePid(turn: Turn, pid: number): void {
+    if (!(pid > 1) || pid === process.pid) return;
+    if (!turn.codePids.includes(pid)) turn.codePids.push(pid);
+    const parent = turn.parent;
+    if (parent && !parent.codePids.includes(pid)) parent.codePids.push(pid);
+  }
+  function noteBoxPids(turn: Turn): void {
+    const box = turn.grokBox;
+    if (!box) return;
+    for (const pid of box.pids()) noteCodePid(turn, pid);
+  }
+  /** No new code call, then every process of the box. A second caller shares this promise. A chat turn has no box. */
+  function closeGrokBox(turn: Turn): Promise<void> {
+    if (turn.grokBoxClosing) return turn.grokBoxClosing;
+    turn.grokCodeClosed = true;
+    noteBoxPids(turn);
+    const box = turn.grokBox;
+    const job = (async () => {
+      if (!box) return;
+      try { await box.endAll(); } catch { /* Grok is still stopped */ }
+      noteBoxPids(turn);
+    })();
+    turn.grokBoxClosing = job;
+    return job;
+  }
+  async function dispatchGrokCode(box: CodeTurn, name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
+    if (name === "code_run") return box.run(args as { command: string });
+    if (name === "code_output") return box.output(args as { id: string });
+    if (name === "code_stop") return box.stop(args as { id: string });
+    if (name === "code_read") return box.read(args as { path: string });
+    if (name === "code_write") return box.write(args as { path: string; content: string });
+    if (name === "code_edit") return box.edit(args as { path: string; old: string; new: string });
+    if (name === "code_list") return box.list(args as { path?: string });
+    if (name === "code_search") return box.search(args as { pattern: string });
+    return { text: `Unknown tool ${name}`, isError: true };
+  }
+  /** One code tool. Never throws. A wrong type is an error text and nothing runs. */
+  async function answerGrokCodeTool(turn: Turn, name: string, rawArgs: unknown): Promise<{ text: string; isError: boolean }> {
+    const ended = (): boolean => turn.closed || turn.cancelRequested || turn.grokCodeClosed === true || !turn.grokBox;
+    try {
+      if (turn.engine !== "grok" || !turn.code) return { text: `Unknown tool ${name}`, isError: true };
+      if (ended()) return { text: GROK_CODE_ENDED, isError: true };
+      const args: Record<string, unknown> = rawArgs !== null && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs as Record<string, unknown> : {};
+      turn.send("activity", { tool: name, summary: grokCodeSummary(name, args) });
+      const guard = grokCodeGuard(name, args);
+      if (guard) return { text: guard, isError: true };
+      const pulse = setInterval(() => {
+        noteActivity(turn, name, false);
+        const child = turn.child;
+        if (child) grokHolds.get(child)?.current?.touch?.();
+      }, 15_000);
+      if (typeof pulse.unref === "function") pulse.unref();
+      try {
+        if (turn.approval === "each-write" && grokCodeChanges(name)) {
+          const card = grokCodeCard(name, args);
+          if (!card) return { text: "The code tool could not answer.", isError: true };
+          const decision = await decideApproval(turn, { tool_name: card.tool, input: card.input });
+          if (decision.behavior !== "allow") return { text: typeof decision.message === "string" ? decision.message : "The person declined.", isError: true };
+          if (ended()) return { text: GROK_CODE_ENDED, isError: true };
+        }
+        const box = turn.grokBox;
+        if (!box || ended()) return { text: GROK_CODE_ENDED, isError: true };
+        noteBoxPids(turn);
+        const result = await dispatchGrokCode(box, name, args);
+        noteBoxPids(turn);
+        return { text: result.text, isError: result.isError };
+      } finally {
+        clearInterval(pulse);
+      }
+    } catch {
+      return { text: "The code tool could not answer.", isError: true };
+    }
+  }
+
+  /**
+   * One Grok turn. The child runs in the bridge's own work folder. A code turn's commands run in the folder's box.
+   * Stop, a closed page, the time limit, an error and the bridge's close end the box first, then Grok.
    */
   async function runGrok(turn: Turn, mode: ClaudeMode, prompt: string): Promise<RunClaudeOut> {
     const launch = getGrokLaunch();
     if (!launch.ok) return { error: launch.reason, sessionId: mode.sessionId, model: "", bridgeRefused: true };
     const made = ensureGrokHome();
     if (!made.ok) return { error: GROK_HOME_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true };
-    const text = turn.images.length > 0 && !prompt.trim() ? IMAGE_DEFAULT_PROMPT : prompt;
-    const system = grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web, turn.tools.map((t) => t.name));
-    const hold: { current: { cancel(): void; sessionId: string | null; pid: number | null } | null } = { current: null };
-    const resume = mode.resume && mode.sessionId ? mode.sessionId : "";
-    const out = await runGrokTurn({
-      launch: grokLaunchOf(launch),
-      cwd: workDir,
-      env,
-      grokHome: grokHomeDir,
-      profilePath: made.profilePath,
-      system,
-      prompt: text,
-      images: turn.images,
-      ...(turn.model ? { model: turn.model } : {}),
-      ...(turn.effort ? { effort: turn.effort } : {}),
-      ...(resume ? { resumeSessionId: resume } : {}),
-      gilb: { url: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}` },
-      anyModel: opts.grokAnyModel === true,
-      clampEffort,
-      limits: { idleMs: GROK_IDLE_MS, turnMaxMs: GROK_TURN_MAX_MS },
-      log,
-      onChild: (child) => {
-        (child as unknown as Record<symbol, true>)[GROK_CHILD] = true;
-        grokHolds.set(child, hold);
-        turn.child = child;
-        watchGrok(child);
-      },
-      onStatus: (status) => {
-        turn.send("status", {
-          engine: "grok",
-          account: "grok",
-          tools: turn.tools.map((t) => t.name),
-          mcpServers: [{ name: "gilb", tools: turn.tools.length }],
-          model: status.model,
-        });
-      },
-      isCancelled: () => turn.cancelRequested || turn.closed || bridgeClosing,
-      noPaths: codexNoPaths,
-      ...(opts.platformOpts?.platform ? { platform: opts.platformOpts.platform } : {}),
-      ...(opts.platformOpts?.grokKeepEnv ? { extraKeep: opts.platformOpts.grokKeepEnv } : {}),
-      hold,
-    });
-    turn.child = null;
-    for (const id of [...turn.pending.keys()]) cancelCall(turn, id);
-    for (const a of [...turn.approvals.values()]) a.settle(false, "The turn ended.");
-    if (out.answer !== undefined && !out.error) {
-      const usage = grokTurnUsage(out.usage, out.model, out.contextTokens);
-      return {
-        result: { type: "result", result: out.answer, is_error: false },
-        sessionId: out.sessionId,
-        model: out.model,
-        ...(usage ? { grokUsage: usage } : {}),
-      };
+    if (turn.code) {
+      const scope = turn.proj ?? workspace;
+      if (!scope) return { error: workspace ? offAnswer() : NO_WORKSPACE, sessionId: mode.sessionId, model: "", bridgeRefused: true };
+      const gate = await grokCodeAdmit(scope);
+      if (!gate.ok) return { error: gate.reason, sessionId: mode.sessionId, model: "", bridgeRefused: true };
+      const opened = await openCodeTurn({ ...gate.input, env });
+      if (!opened.ok) {
+        if (grokBoxFailureIsSystemic(opened.reason)) grokBoxFail = opened.reason;
+        return { error: opened.reason, sessionId: mode.sessionId, model: "", bridgeRefused: true };
+      }
+      turn.grokBox = opened.turn;
     }
-    return {
-      error: out.error ?? GROK_NO_ANSWER_MSG,
-      sessionId: out.sessionId || mode.sessionId,
-      model: out.model,
-      ...(out.bridgeRefused ? { bridgeRefused: true as const } : {}),
-      ...(out.signInRefused ? { apiKeyRefused: true } : {}),
-      ...(out.resumeFailed ? { resumeFailed: true as const } : {}),
-    };
+    const text = turn.images.length > 0 && !prompt.trim() ? IMAGE_DEFAULT_PROMPT : prompt;
+    const codeBits = turn.code ? { preview: previewFor(turn), noProject: !turn.proj } : undefined;
+    const system = grokSystemText(turn.system, !turn.parent && !turn.web, !!turn.parent && !turn.web, turn.tools.map((t) => t.name), codeBits);
+    const hold: { current: { cancel(): void; sessionId: string | null; pid: number | null; touch?: () => void } | null } = { current: null };
+    const resume = mode.resume && mode.sessionId ? mode.sessionId : "";
+    const shownTools = turn.code ? [...GROK_CODE_TOOLS, ...turn.tools.map((t) => t.name).filter((n) => !(GROK_CODE_TOOLS as readonly string[]).includes(n))] : turn.tools.map((t) => t.name);
+    try {
+      const out = await runGrokTurn({
+        launch: grokLaunchOf(launch),
+        cwd: workDir,
+        env,
+        grokHome: grokHomeDir,
+        profilePath: made.profilePath,
+        system,
+        prompt: text,
+        images: turn.images,
+        ...(turn.model ? { model: turn.model } : {}),
+        ...(turn.effort ? { effort: turn.effort } : {}),
+        ...(resume ? { resumeSessionId: resume } : {}),
+        gilb: { url: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}` },
+        anyModel: opts.grokAnyModel === true,
+        clampEffort,
+        limits: { idleMs: GROK_IDLE_MS, turnMaxMs: GROK_TURN_MAX_MS },
+        log,
+        onChild: (child) => {
+          (child as unknown as Record<symbol, true>)[GROK_CHILD] = true;
+          grokHolds.set(child, hold);
+          grokTurnByChild.set(child, turn);
+          turn.child = child;
+          watchGrok(child);
+        },
+        onStatus: (status) => {
+          turn.send("status", {
+            engine: "grok",
+            account: "grok",
+            tools: shownTools,
+            mcpServers: [{ name: "gilb", tools: shownTools.length }],
+            model: status.model,
+          });
+        },
+        isCancelled: () => turn.cancelRequested || turn.closed || bridgeClosing,
+        noPaths: codexNoPaths,
+        ...(opts.platformOpts?.platform ? { platform: opts.platformOpts.platform } : {}),
+        ...(opts.platformOpts?.grokKeepEnv ? { extraKeep: opts.platformOpts.grokKeepEnv } : {}),
+        ...(diagOn ? { diag: (line: string) => log(line) } : {}),
+        hold,
+      });
+      if (out.answer !== undefined && !out.error) {
+        const usage = grokTurnUsage(out.usage, out.model, out.contextTokens);
+        return {
+          result: { type: "result", result: out.answer, is_error: false },
+          sessionId: out.sessionId,
+          model: out.model,
+          ...(usage ? { grokUsage: usage } : {}),
+        };
+      }
+      return {
+        error: out.error ?? GROK_NO_ANSWER_MSG,
+        sessionId: out.sessionId || mode.sessionId,
+        model: out.model,
+        ...(out.bridgeRefused ? { bridgeRefused: true as const } : {}),
+        ...(out.signInRefused ? { apiKeyRefused: true } : {}),
+        ...(out.resumeFailed ? { resumeFailed: true as const } : {}),
+      };
+    } finally {
+      if (turn.code && !turn.parent) { try { await endCodeHandoffs(turn); } catch { /* the box is still closed */ } }
+      await closeGrokBox(turn);
+      turn.child = null;
+      for (const id of [...turn.pending.keys()]) cancelCall(turn, id);
+      for (const a of [...turn.approvals.values()]) a.settle(false, "The turn ended.");
+    }
   }
 
   /** S-FREE-4a: may this Codex code hand-off still start? No once it or its turn was stopped or ended, its page is unpaired, its turn no longer waits for the call, or the bridge closes. */
@@ -18366,9 +18619,10 @@ export function createBridge(opts: BridgeOptions = {}) {
       parsedEfforts = parseHelperEfforts(body, CODEX_EFFORTS);
       if ("error" in parsedEfforts) return json(res, 400, { error: parsedEfforts.error });
     } else if (engine === "grok") {
-      // Grok is chat only. These are refused before any child. A model must be grok-… and one hello is holding. An effort outside the five is refused; one the model lacks is clamped later.
+      // A model must be grok-… and one hello is holding. An effort outside the five is refused; one the model lacks is clamped later. Code is allowed once the folder is known.
       if (body.delegateCoding !== undefined && typeof body.delegateCoding !== "boolean") return json(res, 400, { error: BAD_REQUEST });
-      if (body.mode === "code" || body.delegateCoding === true || body.helpers !== undefined) return json(res, 400, { error: GROK_CHAT_ONLY });
+      // Grok does the code work itself. A helper, a helper effort, or delegateCoding stays refused. mode "code" is decided with the folder, below.
+      if (body.delegateCoding === true || body.helpers !== undefined || body.helperEfforts !== undefined) return json(res, 400, { error: GROK_CODE_ITSELF });
       if (typeof body.model === "string") {
         const held = grokCache?.models ?? [];
         if (!body.model.startsWith("grok-") || !grokModelAllowed(body.model, { anyModel: opts.grokAnyModel === true }) || !held.some((m) => m.id === body.model)) return json(res, 400, { error: GROK_MODEL_MSG });
@@ -18488,6 +18742,13 @@ export function createBridge(opts: BridgeOptions = {}) {
     // A Codex chat turn with helpers is offered one more tool, the bridge's own; a page tool of that name is dropped so the name is the bridge's alone.
     const tools: ToolSpec[] = engine === "codex" && !parent && hasHelpers(parsedHelpers.helpers) ? [...pageTools.filter((t) => t.name !== HELPER_TOOL_NAME), codexHelperTool(parsedHelpers.helpers)] : pageTools;
     if ((!prompt.trim() && imgCheck.images.length === 0) || !system.trim()) return json(res, 400, { error: "prompt and system are required." });
+    // A Grok code turn (a hand-off of one too) is refused here, before the queue and before any event, with the box's own reason. The box itself is opened when the turn starts.
+    if (engine === "grok" && isCode) {
+      const scope = proj ?? workspace;
+      if (!scope) return json(res, 409, codeOff ? offBody() : { error: NO_WORKSPACE });
+      const gate = await grokCodeAdmit(scope);
+      if (!gate.ok) return json(res, 400, { error: gate.reason });
+    }
     // A top-level turn beyond the limit waits for a place (the turn queue); nothing is refused but a queue that is full. `refuse` is the one answer after
     // the wait: the response is already open, so a refusal is an `error` event; before the wait it is the plain JSON answer.
     let queuedOpen = false;
@@ -18602,7 +18863,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     let releaseHop: (() => void) | null = null;
     let hopAgent = "";
     let hopChanged: ReturnType<typeof diffSnapshots> | null = null;
-    if (hopCode && engine === "codex") {
+    if (hopCode && (engine === "codex" || engine === "grok")) {
       const p = parent!;
       (p.hopQueue ??= []).push(turn);
       let done!: () => void;
@@ -18806,7 +19067,8 @@ export function createBridge(opts: BridgeOptions = {}) {
       // Nothing of the turn may still run while the bridge's git does: it could change .git between the checks and git.
       // This looks only at THIS turn's own processes. What stops a second writer in the same .git is not this check: the busy guard (held until the save has finished) and the private
       // git dir `git add` runs in. Windows outside computer mode is files-only (no command tool), so the turn starts no process of its own; the look (a PowerShell start, seconds) is skipped there.
-      const alive = platform === "win32" && !turn.computer && turn.engine === "claude" ? null : await turnProcsStillAlive(turn.codePids);
+      const boxLeft = turn.grokBox?.alive() ? "A process the turn started is still running (1), so nothing was saved; it could change the repo while git runs." : null;
+      const alive = boxLeft ?? (platform === "win32" && !turn.computer && turn.engine === "claude" ? null : await turnProcsStillAlive(turn.codePids));
       if (alive) {
         if (noChangeSeen) return; // nothing was seen to save: no error for a process that still runs
         log(`git save in ${cleanForLog(path.basename(folder))}: ${cleanForLog(alive)}`);
@@ -18954,7 +19216,22 @@ export function createBridge(opts: BridgeOptions = {}) {
           releaseHop?.();
         }
       };
-      const run = (m: ClaudeMode, text: string, onRes?: typeof onResult) => (turn.engine === "codex" ? (turn.web ? runCodexWeb(turn, m, text) : releaseHop ? runCodeHop(m, text) : runCodex(turn, m, text)) : turn.engine === "grok" ? runGrok(turn, m, text) : runClaude(turn, m, text, onRes));
+      const runGrokHop = async (m: ClaudeMode, text: string): Promise<RunClaudeOut> => {
+        const hopAt = Date.now();
+        if (diagOn) log("grok diag hop start");
+        try {
+          if (!(await waitForCodeHop(turn))) return { error: HOP_CODE_STOPPED, sessionId: m.sessionId, model: "", bridgeRefused: true };
+          const folder = turn.proj?.path ?? workspace?.path;
+          const start = folder ? snapshotFolder(folder) : null;
+          const out = await runGrok(turn, m, text);
+          if (folder && start) hopChanged = diffSnapshots(start, snapshotFolder(folder));
+          return out;
+        } finally {
+          if (diagOn) log(`grok diag hop end ms=${Math.max(0, Date.now() - hopAt)}`);
+          releaseHop?.();
+        }
+      };
+      const run = (m: ClaudeMode, text: string, onRes?: typeof onResult) => (turn.engine === "codex" ? (turn.web ? runCodexWeb(turn, m, text) : releaseHop ? runCodeHop(m, text) : runCodex(turn, m, text)) : turn.engine === "grok" ? (releaseHop ? runGrokHop(m, text) : runGrok(turn, m, text)) : runClaude(turn, m, text, onRes));
       let sessionId = resumeId || crypto.randomUUID();
       try {
         await saveOutside();
@@ -19567,6 +19844,14 @@ export function createBridge(opts: BridgeOptions = {}) {
   /** One running preview and the snapshot folder it serves. */
   interface Running extends Preview { snap: string }
   const previews = new Map<string, Running>();
+  /** The bridge's own port, and any preview still listening. Read when a code turn is admitted, after this map exists. */
+  function grokDenyPorts(): number[] {
+    const ports: number[] = [];
+    const add = (n: number): void => { if (Number.isInteger(n) && n >= 1 && n <= 65535 && !ports.includes(n)) ports.push(n); };
+    add(port);
+    for (const preview of previews.values()) add(preview.port);
+    return ports;
+  }
   /** Starts are one at a time, so two presses of Open cannot both pass the port probe and race for the port. */
   let previewChain: Promise<unknown> = Promise.resolve();
   /** Raised by every close (bridge close, unpair, workspace change): a start that began before it must end by cleaning up, never by listening. */
@@ -21166,7 +21451,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     // job is shared, so it is signalled once. A Grok child is ended by endGrokChild (session/cancel when the turn still has a handle, otherwise SIGTERM, then SIGKILL).
     // The Codex stop keeps its own bounds (CODEX_TREE_LIST_MS per read, the Codex grace); main's listing budget governs the Claude path and killAllTracked.
     // codexLive and grokLive still hold a child whose turn already dropped turn.child. Close waits until those pids are gone.
-    const stopped = Promise.all([...turns.values()].map((t) => stopChild(t.child)).concat([...liveGroups.values()].map((c) => stopChild(c)), [...codexLive].map((c) => stopCodexProcess(c, codexKillOpts())), [...grokLive].map((c) => endGrokChild(c)), [...liveChat].map(stopChat))).then(() => killAllTracked()).then(() => previewsClosed).then(() => probeStopped).then(() => grokProbeStopped).then(() => endGitSaves());
+    const stopped = Promise.all([...turns.values()].map((t) => stopChild(t.child)).concat([...liveGroups.values()].map((c) => stopChild(c)), [...codexLive].map((c) => stopCodexProcess(c, codexKillOpts())), [...grokLive].map((c) => endGrokChild(c)), [...liveChat].map(stopChat))).then(() => killAllTracked()).then(() => previewsClosed).then(() => probeStopped).then(() => grokProbeStopped).then(() => grokBoxHello ?? Promise.resolve()).then(() => endGitSaves());
     return stopped.then(() => new Promise<void>((resolve) => {
       // The children are dead by now, so a response still open belongs to a dead turn. server.close() closes only the connections that are idle
       // at the moment it is called, so close those first, and give a response that is finishing its last write a short grace before cutting the rest.
@@ -22962,7 +23247,7 @@ async function main() {
   // Skipped check: the command was found, or it was not. A finished check keeps the three lines it had.
   const grokLine = grokCheck
     ? (grokCheck.ok
-      ? `  Grok: your own \`grok\` ${grokCheck.info.version}; chat turns only, billed to the person's Grok subscription`
+      ? `  Grok: your own \`grok\` ${grokCheck.info.version}; ${platform === "darwin" ? "code turns in the chosen folder on this Mac" : "chat turns"}, billed to the person's Grok subscription`
       : grokCheck.installed
         ? `  Grok: not ready (${firstReasonSentence(grokCheck.reason)})`
         : "  Grok: not installed")

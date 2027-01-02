@@ -275,7 +275,8 @@ function resultText(body) {
   try {
     const msg = JSON.parse(body);
     const part = msg && msg.result && Array.isArray(msg.result.content) ? msg.result.content[0] : null;
-    return part && typeof part.text === "string" ? part.text : "";
+    if (part && typeof part.text === "string") return part.text;
+    return msg && msg.error && typeof msg.error.message === "string" ? msg.error.message : "";
   } catch {
     return "";
   }
@@ -294,6 +295,58 @@ async function postGilb(method, params) {
   return { status: res.status, text };
 }
 
+async function callCodeTools() {
+  if (!gilbUrl) {
+    log({ event: "gilb-call", name: null, status: 0, text: "" });
+    return "";
+  }
+  let calls = [];
+  try {
+    const parsed = JSON.parse(process.env.FAKE_GROK_CODE_CALLS || "[]");
+    calls = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    calls = [];
+  }
+  try {
+    await postGilb("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-grok", version: "0" } });
+    const listed = await postGilb("tools/list", {});
+    let names = [];
+    let write = null;
+    try {
+      const msg = JSON.parse(listed.text);
+      const tools = msg && msg.result && Array.isArray(msg.result.tools) ? msg.result.tools : [];
+      names = tools.map((t) => (t && typeof t.name === "string" ? t.name : "")).filter(Boolean);
+      const found = tools.find((t) => t && t.name === "code_write");
+      write = found && typeof found.description === "string" ? found.description.slice(0, 80) : null;
+    } catch {
+      names = [];
+    }
+    log({ event: "tools-list", names, write });
+    let last = "";
+    for (let i = 0; i < calls.length; i++) {
+      const c = calls[i] && typeof calls[i] === "object" ? calls[i] : {};
+      const name = typeof c.name === "string" ? c.name : "";
+      const hasArgs = Object.prototype.hasOwnProperty.call(c, "arguments");
+      const args = hasArgs ? c.arguments : undefined;
+      const raw = args !== null && typeof args === "object" && !Array.isArray(args)
+        ? { tool_name: `gilb__${name}`, ...args }
+        : { tool_name: `gilb__${name}` };
+      log({ event: "code-call-start", name });
+      toolCall(`tc-code-${i}`, "use_tool", raw, "use_tool");
+      const params = hasArgs ? { name, arguments: args } : { name };
+      const res = await postGilb("tools/call", params);
+      const text = resultText(res.text).slice(0, 120);
+      log({ event: "gilb-call", name, status: res.status, text });
+      toolUpdate(`tc-code-${i}`, { status: "completed" });
+      last = text;
+    }
+    return last;
+  } catch {
+    log({ event: "gilb-call", name: null, status: 0, text: "" });
+    return "";
+  }
+}
+
 async function callGilb() {
   if (!gilbUrl) {
     log({ event: "gilb-call", name: null, status: 0 });
@@ -303,7 +356,7 @@ async function callGilb() {
     await postGilb("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-grok", version: "0" } });
     await postGilb("tools/list", {});
     if (lastPrompt.includes("PARENT")) {
-      const n = lastPrompt.includes("FOUR") ? 4 : 1;
+      const n = lastPrompt.includes("FOUR") ? 4 : lastPrompt.includes("TWO") ? 2 : 1;
       const calls = await Promise.all(Array.from({ length: n }, () => postGilb("tools/call", { name: "run_named_role", arguments: { role: "Echo", task: "hop" } })));
       for (const c of calls) log({ event: "gilb-call", name: "run_named_role", status: c.status });
       return calls.map((c) => resultText(c.text)).join("\n");
@@ -482,6 +535,12 @@ async function play(id) {
     finish(id, "end_turn");
     return;
   }
+  if (script === "code" || lastPrompt.includes("CODE-HOP")) {
+    const text = await callCodeTools();
+    chunk("agent_message_chunk", text || "CODE-DONE");
+    finish(id, "end_turn");
+    return;
+  }
   if (lastPrompt.includes("HOP-TURN")) {
     chunk("agent_message_chunk", "HOP-ANSWER");
     finish(id, "end_turn");
@@ -649,6 +708,14 @@ async function onLine(line) {
         rec.overrideHasChat = over.includes("Use only the gilb tools");
         rec.overrideHasList = over.includes("The gilb tools in this chat");
         rec.overrideHasNamed = over.includes("gilb__run_named_role");
+        rec.overrideHasCode = over.includes("gilb__code_run");
+        rec.overrideHasOutside = over.includes("Nothing outside the folder can be written");
+        rec.overrideHasBox = over.includes("you stay inside the folder's box");
+        rec.overrideHasGit = over.includes("Do not run git commands that change the repository");
+        rec.overrideHasApp = over.includes("Make each new app in its own subfolder");
+        rec.overrideHasView = over.includes("view_image");
+        rec.overrideHasPlaywright = over.includes("Playwright");
+        rec.overrideHasNpm = over.includes("npm.cmd");
       }
     }
     log(rec);

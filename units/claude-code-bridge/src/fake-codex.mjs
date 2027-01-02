@@ -426,6 +426,18 @@ async function runScenario(prompt, threadId, turnId) {
     finishTurn(threadId, turnId, JSON.stringify(texts), "final_answer");
     return;
   }
+  if (prompt.includes("CODETOOL") && thread?.gilbUrl) {
+    const res = await fetch(thread.gilbUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 77, method: "tools/call", params: { name: "code_write", arguments: { path: "codetool.txt", content: "no" } } }),
+    });
+    const body = await res.json();
+    const said = body?.error?.message ?? body?.result?.content?.[0]?.text ?? "";
+    log({ event: "code-tool", text: String(said).slice(0, 120) });
+    finishTurn(threadId, turnId, "code-tool", "final_answer");
+    return;
+  }
   if (prompt.includes("DEAFTERM")) { process.removeAllListeners("SIGTERM"); process.on("SIGTERM", () => log({ event: "sigterm" })); }
   const writeFile = /WRITEFILE:(\S+)/.exec(prompt);
   if (writeFile) {

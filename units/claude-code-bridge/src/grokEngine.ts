@@ -110,6 +110,11 @@ export const GROK_PROFILE = "---\nname: gilb\ndescription: Isolated gilb agent\n
  * all six and no Read rule: search_tool answered and a gilb tool ran).
  * Memory off is the second layer (measured, H2: either flag, or both, left no memory-v2 directory).
  * Telemetry, trace upload and auto-update are off so a private home does not phone home or rewrite itself.
+ *
+ * A tool call waits on Grok's own `tool_timeout_sec`. The grok binary's MCP config comment documents it as
+ * "tool call timeout in seconds (default: 6000)". 6000 seconds is longer than a code_run of 1800 seconds and longer
+ * than an approval wait plus that cap, so this file does not set the key. `MCP_TIMEOUT` (milliseconds) and
+ * `GROK_MCP_STARTUP_TIMEOUT_SECS` cover the client and startup only, not this wait.
  */
 export const GROK_CONFIG = `[permission]
 deny = [
@@ -207,6 +212,8 @@ export interface GrokCancelHandle {
   sessionId: string | null;
   pid: number | null;
   cancel: () => void;
+  /** Moves the silence clock. The bridge calls it while a code tool, or the card before it, is still waiting. */
+  touch?: () => void;
 }
 
 export interface GrokTurnInput {
@@ -239,6 +246,11 @@ export interface GrokTurnInput {
   extraKeep?: readonly string[];
   /** Filled with the live handle before the first request, when the caller wants {@link cancelGrokTurn}. */
   hold?: { current: GrokCancelHandle | null };
+  /**
+   * `--diag` only. One short line: times and a tool name, never the person's text, name or path.
+   * Absent: nothing is written. The bridge passes it only when `--diag` is on.
+   */
+  diag?: (line: string) => void;
 }
 
 export interface GrokProbeInput {
@@ -1255,13 +1267,26 @@ function textOfStop(stop: string, after: string, before: string): { answer?: str
  */
 export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult> {
   const platform = input.platform ?? process.platform;
+  const wall = Date.now();
+  let rounds = 0;
+  let roundOpen = false;
+  let diagEnded = false;
+  const say = (line: string): void => { try { input.diag?.(line); } catch { /* a diag line never stops the turn */ } };
+  const diagFinish = (): void => {
+    if (diagEnded) return;
+    diagEnded = true;
+    say(`grok diag end rounds=${rounds} total=${Math.max(0, Date.now() - wall)}`);
+  };
+  const openRound = (): void => { if (!roundOpen) { roundOpen = true; rounds += 1; } };
+  const closeRound = (): void => { roundOpen = false; };
   const empty = (error: string, extra: Partial<GrokTurnResult> = {}): GrokTurnResult => ({ sessionId: "", model: "", error, ...extra });
-  if (platform === "win32") return empty(GROK_WINDOWS_MSG);
+  if (platform === "win32") { diagFinish(); return empty(GROK_WINDOWS_MSG); }
   const env = isolatedEnv(input.env, input.grokHome, platform, input.extraKeep);
   let child: ChildProcess;
   try {
     child = spawnGrok(input.launch.command, agentArgv(input.launch, input.profilePath), input.cwd, env, platform);
   } catch (e) {
+    diagFinish();
     if (errno(e) === "ENOENT") return empty(GROK_NOT_INSTALLED);
     return empty(pageError(input.noPaths, e instanceof Error ? e.message : "could not start"));
   }
@@ -1270,14 +1295,15 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
   let sessionId: string | null = null;
   let model = "";
   let cancelled = false;
+  const started = Date.now();
+  let lastLine = started;
   const handle: GrokCancelHandle = {
     sessionId: null,
     pid: child.pid ?? null,
     cancel: () => { cancelled = true; },
+    touch: () => { lastLine = Date.now(); },
   };
   if (input.hold) input.hold.current = handle;
-  const started = Date.now();
-  let lastLine = started;
   rpc.setActivity(() => { lastLine = Date.now(); });
   let lineTooLong = false;
   rpc.setLineTooLong(() => { lineTooLong = true; });
@@ -1296,11 +1322,27 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
   const noteTools = (names: string[] | null, model: string) => {
     input.onStatus({ tools: names, model });
   };
+  const toolAt = new Map<string, { name: string; at: number }>();
+  let promptAt = 0;
+  let textLogged = false;
+  const shownTool = (update: Record<string, unknown>): string => {
+    const title = typeof update.title === "string" ? update.title : "";
+    const name = calledName(update) || metaToolName(update) || title || "tool";
+    const clean = name.replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 64);
+    return clean || "tool";
+  };
 
   const guardUpdate = (update: Record<string, unknown>): void => {
     const kind = update.sessionUpdate;
     if (kind === "agent_message_chunk") {
       const text = chunkText(update);
+      if (text && promptAt > 0) {
+        if (!textLogged) {
+          textLogged = true;
+          say(`grok diag text ms=${Math.max(0, Date.now() - promptAt)}`);
+        }
+        openRound();
+      }
       if (sawTool) after += text;
       else before += text;
       return;
@@ -1320,6 +1362,19 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
     if (!decision.ok) {
       input.log(`grok guard name=${decision.name ?? "tool"}`);
       guard.current = { sessionId: sessionId ?? "", model: "", error: GROK_GUARD_MSG, bridgeRefused: true };
+    }
+    const callId = typeof update.toolCallId === "string" ? update.toolCallId : "";
+    if (callId) {
+      if (!toolAt.has(callId)) {
+        openRound();
+        toolAt.set(callId, { name: shownTool(update), at: Date.now() });
+      }
+      if (toolOver(update)) {
+        const rec = toolAt.get(callId);
+        say(`grok diag tool name=${rec?.name ?? shownTool(update)} ms=${rec ? Math.max(0, Date.now() - rec.at) : 0}`);
+        toolAt.delete(callId);
+        closeRound();
+      }
     }
   };
 
@@ -1462,6 +1517,7 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
         if (!set.ok) return { sessionId, model, error: GROK_MODEL_MSG };
       }
     }
+    say(`grok diag ready ms=${Math.max(0, Date.now() - wall)}`);
     // The file is absent until a prompt has run (measured, b2/when.json), so a fresh session is checked on the first update.
     // A file already on disk from an earlier turn is checked here, before any prompt.
     const early = grokToolsOfSession(input.grokHome, sessionId);
@@ -1489,6 +1545,7 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
     // The person's words are sent unchanged. No prompt-block field was found that makes a built-in
     // slash command reach the model.
     blocks.push({ type: "text", text: input.prompt });
+    promptAt = Date.now();
     const promptP = rpc.request("session/prompt", { sessionId, prompt: blocks }, input.limits.turnMaxMs);
     const watchdog = new Promise<never>((_resolve, reject) => {
       const timer = setInterval(() => {
@@ -1567,6 +1624,7 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
     const message = e instanceof Error ? e.message : "the request failed";
     return { sessionId: sessionId ?? "", model: "", error: pageError(input.noPaths, message) };
   } finally {
+    diagFinish();
     clearInterval(cancelTimer);
     if (expectFileLater && !toolsCheckedLater && sessionId && grokToolsOfSession(input.grokHome, sessionId) === null) noteMissing();
     if (input.hold) input.hold.current = null;

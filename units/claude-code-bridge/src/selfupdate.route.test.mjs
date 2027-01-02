@@ -249,7 +249,7 @@ describe("command line", () => {
     const r = spawnSync(process.execPath, [BUILT, "--selftest", "--port", String(free), "--state-dir", "/nonexistent/should-not-be-read"], { encoding: "utf8", timeout: 15000 });
     expect(r.status).toBe(0);
     expect(r.stdout.trim()).toBe(`build ${BRIDGE_BUILD}`);
-    expect(BRIDGE_BUILD).toBe("0.11.1");
+    expect(BRIDGE_BUILD).toBe("0.12.0");
     await new Promise((resolve, reject) => { const s = net.createServer().once("error", reject).listen(free, "127.0.0.1", () => s.close(() => resolve())); });
   });
 
