@@ -39,6 +39,23 @@ export const GROK_PLAN_LIMIT_MSG = "Your Grok plan has reached its limit. Try ag
 export const GROK_NO_ANSWER_MSG = "Grok gave no answer.";
 export const GROK_MODEL_MSG = "Grok did not accept that model or effort.";
 
+/** A `grok models` sentence this bridge has not measured. The version is the one `grok --version` already parsed. */
+export function grokUnknownCliMsg(version: string): string {
+  return `This bridge does not know Grok ${version} yet. Update the bridge.`;
+}
+
+/** A stopReason that is not one of the five this bridge handles. A token that is not a short name is not repeated. */
+export function grokUnknownStopMsg(stop: string): string {
+  return /^[a-z0-9_]{1,40}$/.test(stop)
+    ? `This bridge does not know the Grok stop ${stop} yet. Update the bridge.`
+    : "This bridge does not know this Grok stop yet. Update the bridge.";
+}
+
+/** The account no longer has this model. The id is one this bridge already accepted as a model id. */
+export function grokMissingModelMsg(model: string): string {
+  return `Grok does not have the model ${model}.`;
+}
+
 /** `grok models` gets a private `--leader-socket`. The batch 1 probe used that flag and still read the sign-in sentence. */
 const VERSION_MS = 10_000;
 const STEP_MS = 20_000;
@@ -385,6 +402,8 @@ export class GrokRpc {
   private tooLong = false;
   private exited = false;
   private spawnCode = "";
+  /** The first stderr line, or the spawn error text. Callers strip paths before anyone sees it. */
+  private exitWhy = "";
 
   constructor(child: ChildProcess) {
     this.child = child;
@@ -394,6 +413,7 @@ export class GrokRpc {
       if (rest) this.pushOut(rest);
       const errRest = this.errDec.end();
       if (errRest) this.pushErr(errRest);
+      if (this.errBuf.trim()) this.rememberWhy(this.errBuf);
       this.failAll(new GrokCallError("exited", "exit"));
     });
     child.stderr?.on("data", (d: Buffer | string) => {
@@ -408,6 +428,7 @@ export class GrokRpc {
     child.on("error", (e) => {
       this.spawnCode = errno(e);
       this.exited = true;
+      if (!this.exitWhy && e instanceof Error && e.message) this.exitWhy = e.message.slice(0, 300);
       // The Node message names the command path. Callers map ENOENT to the installed sentence.
       this.failAll(new GrokCallError(this.spawnCode === "ENOENT" ? "ENOENT" : "exited", "exit"));
     });
@@ -422,6 +443,8 @@ export class GrokRpc {
   hasExited(): boolean { return this.exited; }
   /** `ENOENT` when the command was not found. Empty otherwise. */
   spawnError(): string { return this.spawnCode; }
+  /** The first line from the child before it died. May contain a path. Empty when it said nothing. */
+  exitLine(): string { return this.exitWhy; }
 
   private failAll(err: GrokCallError): void {
     for (const p of this.pending.values()) {
@@ -443,11 +466,18 @@ export class GrokRpc {
     let i = this.errBuf.indexOf("\n");
     while (i >= 0) {
       if (i > GROK_LINE_MAX) { this.noteTooLong(); return; }
+      this.rememberWhy(this.errBuf.slice(0, i));
       this.errBuf = this.errBuf.slice(i + 1);
       this.onActivity();
       i = this.errBuf.indexOf("\n");
     }
     if (this.errBuf.length > GROK_LINE_MAX) this.noteTooLong();
+  }
+
+  private rememberWhy(line: string): void {
+    if (this.exitWhy) return;
+    const trimmed = line.trim();
+    if (trimmed) this.exitWhy = trimmed.slice(0, 300);
   }
 
   private noteTooLong(): void {
@@ -1011,6 +1041,14 @@ function pageError(noPaths: (text: string) => string, message: string): string {
   return text.length > ERROR_MAX ? text.slice(0, ERROR_MAX) : text;
 }
 
+/** The first stderr line with path tokens removed. "exited" when the line was empty or only a path. */
+function whyLine(raw: string): string {
+  const line = raw.split(/\r?\n/).map((s) => s.trim()).find((s) => s !== "") ?? "";
+  const stripped = line.replace(/[A-Za-z]:\\[^\s]+/g, "").replace(/\/[^\s]+/g, "").replace(/\s+/g, " ").trim().replace(/[:\s]+$/, "");
+  if (!stripped || stripped === "exited") return "exited";
+  return stripped.slice(0, 200);
+}
+
 function dataMessage(data: unknown): string {
   if (typeof data === "string") return data;
   if (isRecord(data) && typeof data.message === "string") return data.message;
@@ -1035,6 +1073,17 @@ function isPlanLimit(message: string, data: unknown): boolean {
   const blob = `${message}\n${dataMessage(data)}`;
   if (/\b429\b/.test(blob) || /\b402\b/.test(blob)) return true;
   return /rate limit/i.test(blob) || /usage limit/i.test(blob);
+}
+
+/**
+ * Measured on grok 1.0.122, 2027-01-02: session/set_config_option for grok-9.9 returns
+ * code -32602, message "Invalid params", data "unknown model id". A content-filter 403
+ * says permission-denied and is not this.
+ */
+function isMissingModel(message: string, data: unknown): boolean {
+  const blob = `${message}\n${dataMessage(data)}`;
+  if (/permission-denied/i.test(blob)) return false;
+  return /unknown model id/i.test(blob) || /model not found/i.test(blob);
 }
 
 function authKind(init: unknown): "ok" | "apiKey" | "none" {
@@ -1135,7 +1184,7 @@ export async function probeGrok(input: GrokProbeInput): Promise<GrokProbeResult>
   const signIn = grokSignIn(`${modelsRun.stdout}\n${modelsRun.stderr}`);
   if (signIn === "apiKey") return { installed: true, version, supported, signIn, models: null, reason: GROK_APIKEY_MSG };
   if (signIn === "none") return { installed: true, version, supported, signIn, models: null, reason: GROK_NONE_MSG };
-  if (signIn === "unknown") return { installed: true, version, supported, signIn, models: null, reason: GROK_UNREADABLE_MSG };
+  if (signIn === "unknown") return { installed: true, version, supported, signIn, models: null, reason: grokUnknownCliMsg(version) };
   let child: ChildProcess;
   try {
     child = spawnGrok(input.launch.command, agentArgv(input.launch, null), input.cwd, env, platform);
@@ -1164,6 +1213,10 @@ export async function probeGrok(input: GrokProbeInput): Promise<GrokProbeResult>
     failed = true;
     const kind = e instanceof GrokCallError ? e.kind : "exit";
     log(`grok probe failed kind=${kind}`);
+    if (kind === "exit") {
+      const why = whyLine(rpc.exitLine());
+      if (why !== "exited") return { installed: true, version, supported, signIn, models: null, failed: true, reason: `Grok: ${why}` };
+    }
     if (kind === "timeout" || kind === "exit" || kind === "line") {
       return { installed: true, version, supported, signIn, models: null, failed: true };
     }
@@ -1193,7 +1246,8 @@ function textOfStop(stop: string, after: string, before: string): { answer?: str
   if (stop === "cancelled") return { error: GROK_NO_ANSWER_MSG };
   if (stop === "refusal") return { error: GROK_REFUSED_MSG };
   if (stop === "max_tokens" || stop === "max_turn_requests") return answer ? { answer } : { error: GROK_NO_ANSWER_MSG };
-  return { error: GROK_NO_ANSWER_MSG };
+  if (stop === "") return { error: GROK_NO_ANSWER_MSG };
+  return { error: grokUnknownStopMsg(stop) };
 }
 
 /**
@@ -1214,6 +1268,7 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
   input.onChild(child);
   const rpc = new GrokRpc(child);
   let sessionId: string | null = null;
+  let model = "";
   let cancelled = false;
   const handle: GrokCancelHandle = {
     sessionId: null,
@@ -1336,6 +1391,7 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
   }, 50);
   if (typeof cancelTimer.unref === "function") cancelTimer.unref();
 
+  let initDone = false;
   try {
     if (wantStop() === "cancel") {
       await finishCancel();
@@ -1343,6 +1399,7 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
     }
     if (rpc.spawnError() === "ENOENT") return empty(GROK_NOT_INSTALLED);
     const init = await rpc.request("initialize", CLIENT, STEP_MS);
+    initDone = true;
     const version = agentVersion(init);
     if (!version || !grokVersionAtLeast(version)) {
       input.log(`grok version=${version ?? "none"}`);
@@ -1371,23 +1428,27 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
     sessionId = typeof createdRow.sessionId === "string" && createdRow.sessionId ? createdRow.sessionId : (input.resumeSessionId ?? "");
     handle.sessionId = sessionId;
     if (!sessionId) return empty(pageError(input.noPaths, "session id missing"));
-    let model = currentOf(created, "model");
+    model = currentOf(created, "model");
     let latest: unknown = created;
-    const setOption = async (configId: string, value: string): Promise<boolean> => {
+    const setOption = async (configId: string, value: string): Promise<{ ok: true } | { ok: false; error: GrokCallError | null }> => {
       try {
         latest = await rpc.request("session/set_config_option", { sessionId, configId, value }, STEP_MS);
       } catch (e) {
-        if (e instanceof GrokCallError && e.kind === "rpc") return false;
+        if (e instanceof GrokCallError && e.kind === "rpc") return { ok: false, error: e };
         throw e;
       }
-      return currentOf(latest, configId) === value;
+      return currentOf(latest, configId) === value ? { ok: true } : { ok: false, error: null };
     };
     const allow = { anyModel: input.anyModel };
     if (input.model !== undefined && !grokModelAllowed(input.model, allow)) return { sessionId, model, error: GROK_MODEL_MSG };
     const chosen = input.model ?? chooseGrokModel(parseGrokModels(created), allow);
     if (input.model === undefined && !chosen) return { sessionId, model, error: GROK_NO_MODEL_MSG };
     if (chosen && chosen !== model) {
-      if (!await setOption("model", chosen)) return { sessionId, model, error: GROK_MODEL_MSG };
+      const set = await setOption("model", chosen);
+      if (!set.ok) {
+        const named = set.error && isMissingModel(set.error.message, set.error.data) && MODEL_ID_RE.test(chosen) ? grokMissingModelMsg(chosen) : "";
+        return { sessionId, model: chosen, error: named || GROK_MODEL_MSG };
+      }
       model = currentOf(latest, "model");
     }
     if (input.effort !== undefined) {
@@ -1397,7 +1458,8 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
         : (supported.includes(input.effort) ? input.effort : undefined);
       if (picked && picked !== currentOf(latest, "reasoning_effort")) {
         if (!MODEL_ID_RE.test(picked)) return { sessionId, model, error: GROK_MODEL_MSG };
-        if (!await setOption("reasoning_effort", picked)) return { sessionId, model, error: GROK_MODEL_MSG };
+        const set = await setOption("reasoning_effort", picked);
+        if (!set.ok) return { sessionId, model, error: GROK_MODEL_MSG };
       }
     }
     // The file is absent until a prompt has run (measured, b2/when.json), so a fresh session is checked on the first update.
@@ -1421,6 +1483,11 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
         blocks.push({ type: "image", mimeType: image.mediaType, data: image.data });
       }
     }
+    // Measured on grok 1.0.122: a text block is the prompt. Request _meta.verbatim, block _meta,
+    // annotations, a verbatim field, x.ai/verbatim, session _meta.verbatim, and `grok --verbatim`
+    // (on `agent` and on headless `-p`) all finish /context locally, with no assistant text.
+    // The person's words are sent unchanged. No prompt-block field was found that makes a built-in
+    // slash command reach the model.
     blocks.push({ type: "text", text: input.prompt });
     const promptP = rpc.request("session/prompt", { sessionId, prompt: blocks }, input.limits.turnMaxMs);
     const watchdog = new Promise<never>((_resolve, reject) => {
@@ -1487,11 +1554,15 @@ export async function runGrokTurn(input: GrokTurnInput): Promise<GrokTurnResult>
     if (e instanceof GrokCallError && e.kind === "rpc" && isPlanLimit(e.message, e.data)) {
       return { sessionId: sessionId ?? "", model: "", error: GROK_PLAN_LIMIT_MSG };
     }
+    if (e instanceof GrokCallError && e.kind === "rpc" && isMissingModel(e.message, e.data) && MODEL_ID_RE.test(model)) {
+      return { sessionId: sessionId ?? "", model, error: grokMissingModelMsg(model) };
+    }
     if (e instanceof GrokCallError && e.kind === "line") {
       return { sessionId: sessionId ?? "", model: "", error: GROK_LINE_MSG, bridgeRefused: true };
     }
     if (e instanceof GrokCallError && (e.kind === "timeout" || e.kind === "exit")) {
-      return { sessionId: sessionId ?? "", model: "", error: e.kind === "timeout" ? GROK_IDLE_MSG : pageError(input.noPaths, "exited") };
+      const why = e.kind === "timeout" || initDone ? "exited" : whyLine(rpc.exitLine());
+      return { sessionId: sessionId ?? "", model: "", error: e.kind === "timeout" ? GROK_IDLE_MSG : pageError(input.noPaths, why) };
     }
     const message = e instanceof Error ? e.message : "the request failed";
     return { sessionId: sessionId ?? "", model: "", error: pageError(input.noPaths, message) };

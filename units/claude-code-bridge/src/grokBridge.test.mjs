@@ -10,7 +10,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createBridge, CROSS_CODER_UNKNOWN, DEFAULT_LABEL, GROK_CHAT_ONLY, GROK_EFFORTS, grokToolListSentence, parseCli, serviceInstall } from "./bridge.ts";
+import { createBridge, CROSS_CODER_UNKNOWN, DEFAULT_LABEL, fetchCode, GROK_CHAT_ONLY, GROK_EFFORTS, grokToolListSentence, pairingBanner, parseCli, serviceInstall } from "./bridge.ts";
 import {
   GROK_APIKEY_MSG,
   GROK_MODEL_MSG,
@@ -19,7 +19,9 @@ import {
   GROK_NOT_INSTALLED,
   GROK_PLAN_LIMIT_MSG,
   GROK_REFUSED_MSG,
+  grokMissingModelMsg,
   GROK_TOO_OLD,
+  GROK_UNREADABLE_MSG,
   GROK_WINDOWS_MSG,
 } from "./grokEngine.ts";
 import { removeTestDir } from "./testTeardown.mjs";
@@ -272,6 +274,26 @@ describe("Grok on the bridge", () => {
     expect(g.models.filter((m) => m.default).map((m) => m.id)).toEqual(["grok-4.7"]);
   });
 
+  it("the pairing lines name the person's AI, for a terminal, a file, and --code", () => {
+    const banner = pairingBanner("ABC-DEF", true, "node bridge.mjs --code");
+    const file = pairingBanner("ABC-DEF", false, "node bridge.mjs --code");
+    expect(banner).toContain("press Connect, choose your AI, and type this code.");
+    expect(file).toContain("press Connect, choose your AI, and type that code.");
+    expect(banner).not.toContain("Claude Code");
+    expect(file).not.toContain("Claude Code");
+    expect(fetchCode.toString()).toContain("choose your AI, and type it.");
+  });
+
+  itPosix("hello when the first check dies after the sign-in was read", async () => {
+    await startBridge({ script: "die" });
+    const g = await waitGrok();
+    expect(g.account).toBe("unknown");
+    expect(g.models).toEqual([]);
+    expect(g.ready).toBe(false);
+    expect(g.reason).toBe(GROK_UNREADABLE_MSG);
+    expect(g.reason).not.toBe(GROK_NO_MODEL_MSG);
+  });
+
   itPosix("hello when the account is older than Grok 4.7", async () => {
     await startBridge({ env: { FAKE_GROK_MODELS: "grok-4.6,grok-4.5" } });
     const g = await waitGrok();
@@ -306,6 +328,28 @@ describe("Grok on the bridge", () => {
     expect(kept.models.filter((m) => m.default).map((m) => m.id)).toEqual(["grok-10"]);
     expect(lines.some((l) => l.startsWith("grok probe failed; the good result"))).toBe(true);
     expect(fs.existsSync(path.join(cwd, SESSION))).toBe(false);
+  });
+
+  itPosix("hello and a turn on the Grok 5 stand-in", async () => {
+    await startBridge({ env: { FAKE_GROK_PROFILE: "five" } });
+    const g = await waitGrok();
+    expect(g.account).toBe("grok");
+    expect(g.ready).toBe(true);
+    expect(g.models.map((m) => m.id)).toEqual(["grok-5-beta", "grok-4.7"]);
+    expect(g.models.find((m) => m.default).id).toBe("grok-5-beta");
+    expect(g.models.find((m) => m.id === "grok-4.7").default).toBe(false);
+    expect(g.models.find((m) => m.id === "grok-5-beta").efforts).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    const plain = await turn(secret, { engine: "grok", prompt: "hello", effort: "max" });
+    expect(plain.message.model).toBe("grok-5-beta");
+    expect(plain.message.usage.contextWindow).toBe(576000);
+    expect(rows().some((r) => r.method === "session/set_config_option" && r.configId === "model" && r.value === "grok-5-beta")).toBe(true);
+    expect(rows().some((r) => r.method === "session/set_config_option" && r.configId === "reasoning_effort" && r.value === "max")).toBe(true);
+    const stayed = await turn(secret, { engine: "grok", prompt: "stay", model: "grok-4.7", sessionId: plain.message.sessionId });
+    expect(stayed.message.model).toBe("grok-4.7");
+    expect(rows().filter((r) => r.method === "session/set_config_option" && r.configId === "model").map((r) => r.value)).not.toContain("grok-4.7");
+    const raised = await turn(secret, { engine: "grok", prompt: "up", sessionId: plain.message.sessionId });
+    expect(raised.message.model).toBe("grok-5-beta");
+    expect(rows().filter((r) => r.method === "session/resume")).toHaveLength(2);
   });
 
   itPosix("hello with --grok-any-model still defaults to the highest version", async () => {
@@ -499,6 +543,20 @@ describe("Grok on the bridge", () => {
     envBox.FAKE_GROK_SCRIPT = "http403";
     const refused = await turn(secret, { engine: "grok", prompt: "hi" });
     expect(refused.error.message).toBe(GROK_REFUSED_MSG);
+  });
+
+  itPosix("a model the account no longer has is named, at set and at the prompt", async () => {
+    await startBridge({ env: { FAKE_GROK_MODELS: "grok-9.9,grok-4.7" } });
+    await waitGrok();
+    envBox.FAKE_GROK_SCRIPT = "missing-model";
+    const atSet = await turn(secret, { engine: "grok", model: "grok-9.9", prompt: "hi" });
+    expect(atSet.error.message).toBe(grokMissingModelMsg("grok-9.9"));
+    expect(atSet.error.message).not.toBe("Grok: Internal error");
+    expect(atSet.error.message).not.toBe(GROK_MODEL_MSG);
+    envBox.FAKE_GROK_SCRIPT = "missing-model-prompt";
+    const atPrompt = await turn(secret, { engine: "grok", model: "grok-9.9", prompt: "hi" });
+    expect(atPrompt.error.message).toBe(grokMissingModelMsg("grok-9.9"));
+    expect(atPrompt.error.message).not.toBe("Grok: Internal error");
   });
 
   itPosix("a turn with no engine still runs Claude, a codex turn still runs Codex, and an unknown engine starts neither", async () => {

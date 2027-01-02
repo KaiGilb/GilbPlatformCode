@@ -418,7 +418,7 @@ itPosix("each sign-in sentence is its own result, and a key does not start a chi
 
   const unknown = await probe({ FAKE_GROK_SIGNIN: "garbage" });
   expect(unknown.result.signIn).toBe("unknown");
-  expect(unknown.result.reason).toBe(G.GROK_UNREADABLE_MSG);
+  expect(unknown.result.reason).toBe("This bridge does not know Grok 1.0.77 yet. Update the bridge.");
   expect(unknown.rows.some((r) => r.argv && r.argv.includes("agent"))).toBe(false);
 });
 
@@ -691,6 +691,9 @@ itPosix("max tokens keeps the text, a cancel stop does not, and an empty end has
   expect((await turn({ FAKE_GROK_SCRIPT: "max-turn" })).result.answer).toBe("SOME");
   expect((await turn({ FAKE_GROK_SCRIPT: "cancelled" })).result.error).toBe(G.GROK_NO_ANSWER_MSG);
   expect((await turn({ FAKE_GROK_SCRIPT: "empty" })).result.error).toBe(G.GROK_NO_ANSWER_MSG);
+  const unknownStop = await turn({ FAKE_GROK_SCRIPT: "unknown-stop" });
+  expect(unknownStop.result.answer).toBeUndefined();
+  expect(unknownStop.result.error).toBe("This bridge does not know the Grok stop hook_blocked yet. Update the bridge.");
 });
 
 itPosix("any other error is prefixed, stripped of paths, and cut at 500", async () => {
@@ -858,6 +861,10 @@ itPosix("a real call reaches the gilb url it was given", async () => {
 itPosix("a child that dies, and a grandchild, are both gone", async () => {
   const dead = await turn({ FAKE_GROK_SCRIPT: "die" });
   expect(dead.result.error).toBe("Grok: exited");
+  const why = await turn({ FAKE_GROK_SCRIPT: "die-why" });
+  expect(why.result.error).toBe("Grok: bad CPU type in executable");
+  expect(why.result.error).not.toContain("/tmp");
+  expect(why.result.error).not.toContain("grok-not-real");
   const kid = await turn({ FAKE_GROK_CHILD: "1" });
   expect(kid.result.answer).toBe("OK.");
   const child = kid.rows.find((r) => r.event === "child");

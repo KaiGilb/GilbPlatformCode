@@ -103,6 +103,12 @@ const MCP_SERVER_DATA = "data did not match any variant of untagged enum McpServ
 function modelRows() {
   const raw = process.env.FAKE_GROK_MODELS;
   if (raw) return raw.split(",").map((s) => s.trim()).filter(Boolean).map((id) => [id, id]);
+  if (process.env.FAKE_GROK_PROFILE === "five") {
+    return [
+      ["grok-5-beta", "Grok 5 Beta"],
+      ["grok-4.7", "Grok 4.7"],
+    ];
+  }
   return [
     ["grok-5-beta", "Grok 5 Beta"],
     ["grok-5", "Grok 5"],
@@ -133,11 +139,12 @@ function availableModels() {
   for (const [id, name] of modelRows()) {
     if (!/^[a-z0-9][a-z0-9.-]{0,62}$/.test(id)) continue;
     const over = effortOverride(id);
-    const meta = { totalContextTokens: 256000 };
+    const five = process.env.FAKE_GROK_PROFILE === "five" && id === "grok-5-beta";
+    const meta = { totalContextTokens: five ? 576000 : 256000 };
     if (over === "none") {
       meta.supportsReasoningEffort = false;
     } else {
-      const ids = over ? over.split("|").map((s) => s.trim()).filter(Boolean) : SHARED_EFFORTS;
+      const ids = over ? over.split("|").map((s) => s.trim()).filter(Boolean) : (five ? ["low", "medium", "high", "xhigh", "max"] : SHARED_EFFORTS);
       meta.supportsReasoningEffort = true;
       meta.reasoningEfforts = ids.map((effort) => ({ id: effort, value: effort }));
     }
@@ -317,6 +324,10 @@ async function play(id) {
   if (script === "silent") return;
   if (script === "bigline") {
     process.stdout.write(Buffer.alloc(16 * 1024 * 1024 + 1, 0x61));
+    return;
+  }
+  if (script === "missing-model-prompt") {
+    respondError(id, -32603, "Internal error", "model not found");
     return;
   }
   if (script === "http403") {
@@ -515,6 +526,22 @@ async function play(id) {
     finish(id, "end_turn");
     return;
   }
+  if (script === "unknown-stop") {
+    chunk("agent_message_chunk", "HI");
+    finish(id, "hook_blocked");
+    return;
+  }
+  if (script === "slash") {
+    const verbatim = process.env.FAKE_GROK_VERBATIM === "1";
+    const words = lastPrompt.trim();
+    if (!verbatim && words.startsWith("/")) {
+      finish(id, "end_turn", { totalTokens: 1, modelId: currentModel, usage: {} });
+      return;
+    }
+    chunk("agent_message_chunk", `RECEIVED ${words}`);
+    finish(id, "end_turn");
+    return;
+  }
   chunk("agent_message_chunk", "OK.");
   finish(id, "end_turn");
 }
@@ -553,6 +580,11 @@ async function handle(msg) {
   if (msg.method === "session/set_config_option") {
     if (script === "reject-model") {
       respondError(id, -32602, "Invalid params");
+      return;
+    }
+    // grok 1.0.122, measured 2027-01-02: set_config_option grok-9.9.
+    if (script === "missing-model" && params.configId === "model") {
+      respondError(id, -32602, "Invalid params", "unknown model id");
       return;
     }
     if (script !== "bad-model") {
@@ -644,6 +676,10 @@ if (mode === "agent") await runAgent();
 
 async function runAgent() {
   if (process.env.FAKE_GROK_SCRIPT === "die") process.exit(1);
+  if (process.env.FAKE_GROK_SCRIPT === "die-why") {
+    process.stderr.write("bad CPU type in executable: /tmp/grok-not-real\n");
+    process.exit(1);
+  }
   if (process.env.FAKE_GROK_CHILD === "1") {
     const child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
     log({ event: "child", pid: child.pid });

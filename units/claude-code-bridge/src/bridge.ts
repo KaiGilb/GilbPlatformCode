@@ -629,7 +629,7 @@ export interface ServiceFs {
 
 export const BRIDGE_VERSION = "1";
 /** Package version of this bridge. `/v1/hello` reports it; an older bridge sends none. */
-export const BRIDGE_BUILD = "0.11.0";
+export const BRIDGE_BUILD = "0.11.1";
 export const DEFAULT_PORT = 47821;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -17129,11 +17129,15 @@ export function createBridge(opts: BridgeOptions = {}) {
       log(`grok probe failed; the good result from ${Math.round((now() - grokCache.at) / 1000)} s ago is kept`);
       return;
     }
-    const models = s.models ? grokHelloModels(s.models) : [];
+    const modelsRead = Array.isArray(s.models);
+    const models = Array.isArray(s.models) ? grokHelloModels(s.models) : [];
+    let account = grokAccountOf(s.signIn);
+    // A subscription sentence with no model list means the check died before session/new. That is not "no Grok 4.7".
+    if (account === "grok" && !modelsRead) account = "unknown";
     let reason = s.reason;
     if (!reason && s.failed) reason = GROK_UNREADABLE_MSG;
-    if (!reason && s.installed && s.supported && grokAccountOf(s.signIn) === "grok" && models.length === 0) reason = GROK_NO_MODEL_MSG;
-    const next: GrokProbeCache = { installed: s.installed, version: s.version, supported: s.supported, account: grokAccountOf(s.signIn), models, at: now() };
+    if (!reason && s.installed && s.supported && account === "grok" && modelsRead && models.length === 0) reason = GROK_NO_MODEL_MSG;
+    const next: GrokProbeCache = { installed: s.installed, version: s.version, supported: s.supported, account, models, at: now() };
     if (reason) next.reason = reason;
     grokCache = next;
   };
@@ -21704,8 +21708,8 @@ function hintStatus(opts: CliOptions, deps: ServiceDeps): string {
 /** The pairing lines of the start banner: the code only when the output is a terminal screen; otherwise (a service writing to a file) how to see it. */
 export function pairingBanner(code: string, isTty: boolean, codeCommand: string): string {
   return isTty
-    ? `  Pairing code: ${code}\n  In the app that gave you this command, press Connect, choose Claude Code, and type this code.`
-    : `  Pairing code: not shown here (this output is not a terminal screen and may be a file).\n  In a terminal window run:  ${codeCommand}\n  then, in the app, press Connect, choose Claude Code, and type that code.`;
+    ? `  Pairing code: ${code}\n  In the app that gave you this command, press Connect, choose your AI, and type this code.`
+    : `  Pairing code: not shown here (this output is not a terminal screen and may be a file).\n  In a terminal window run:  ${codeCommand}\n  then, in the app, press Connect, choose your AI, and type that code.`;
 }
 export async function fetchCode(opts: CliOptions, deps: ServiceDeps): Promise<ServiceResult> {
   const lbl = badLabel(opts);
@@ -21725,7 +21729,7 @@ export async function fetchCode(opts: CliOptions, deps: ServiceDeps): Promise<Se
     const res = await fetch(`http://127.0.0.1:${port}/control/code`, { headers: { "x-bridge-control": token } });
     if (!res.ok) return { ok: false, message: `The bridge on port ${port} did not give the code (${res.status}). Is it the current one? ${tryStatus}` };
     const b: { code?: unknown } = await res.json();
-    return { ok: true, message: `Pairing code: ${b.code}\nIn the app, press Connect, choose Claude Code, and type it.` };
+    return { ok: true, message: `Pairing code: ${b.code}\nIn the app, press Connect, choose your AI, and type it.` };
   } catch {
     return { ok: false, message: `The bridge is not answering on port ${port}. ${tryStatus}${st.ok === false ? ` Last start failed: ${st.reason}` : ""}` };
   }
