@@ -1181,6 +1181,24 @@ setInterval(() => {}, 1000);
     expect(streamed.text.includes("\uFFFD")).toBe(false);
     expect(lonePair(streamed.text)).toBe(false);
   });
+
+  it("does not start clang, cc, xcrun or xcode-select", async () => {
+    const src = readFileSync(fileURLToPath(new URL("./codeBox.ts", import.meta.url)), "utf8");
+    expect(src.includes("clang")).toBe(false);
+    expect(src.includes("xcrun")).toBe(false);
+    expect(src.includes("xcode-select")).toBe(false);
+    expect(src.includes("codebox-sup")).toBe(false);
+    expect(src.includes("Perl is not on this Mac, so the box is unavailable.")).toBe(true);
+    const turn = await turnOf(tree());
+    const hitsP = watchCompilers(3000);
+    const ran = await code_run(turn, { command: "true" });
+    const read = await code_read(turn, { path: "missing.txt" });
+    const hits = await hitsP;
+    expect(ran.text.startsWith("exit 0")).toBe(true);
+    expect(read.isError).toBe(true);
+    expect(hits.bad).toBe(0);
+    expect(hits.perl).toBeGreaterThan(0);
+  });
 });
 
 const DAEMON = [
@@ -1232,5 +1250,53 @@ function watchPs(ms) {
     let buf = "";
     child.stdout.on("data", (chunk) => { buf += chunk; });
     child.on("exit", () => resolve(Number(buf.trim() || "0")));
+  });
+}
+
+function watchCompilers(ms) {
+  const script = [
+    'const { spawnSync } = require("child_process");',
+    "const parent = Number(process.argv[1]);",
+    "const until = Date.now() + Number(process.argv[2]);",
+    "let bad = 0;",
+    "let perl = 0;",
+    "while (Date.now() < until) {",
+    '  const out = spawnSync("/bin/ps", ["-ax", "-o", "pid=,ppid=,comm="], { encoding: "utf8" });',
+    "  const rows = [];",
+    '  for (const line of String(out.stdout || "").split("\\n")) {',
+    '    const found = line.trim().match(/^(\\d+)\\s+(\\d+)\\s+(\\S+)/);',
+    "    if (!found) continue;",
+    "    rows.push({ pid: Number(found[1]), ppid: Number(found[2]), comm: found[3].split(\"/\").pop() });",
+    "  }",
+    "  const byPid = new Map(rows.map((row) => [row.pid, row]));",
+    "  const under = (pid) => {",
+    "    let cur = pid;",
+    "    const seen = new Set();",
+    "    while (cur > 1 && !seen.has(cur)) {",
+    "      if (cur === parent) return true;",
+    "      seen.add(cur);",
+    "      const row = byPid.get(cur);",
+    "      if (!row) return false;",
+    "      cur = row.ppid;",
+    "    }",
+    "    return false;",
+    "  };",
+    "  for (const row of rows) {",
+    "    if (!under(row.pid)) continue;",
+    '    if (row.comm === "clang" || row.comm === "cc" || row.comm === "xcrun" || row.comm === "xcode-select") bad += 1;',
+    '    if (row.comm === "perl") perl += 1;',
+    "  }",
+    "  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);",
+    "}",
+    'process.stdout.write(bad + " " + perl);',
+  ].join("\n");
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, ["-e", script, String(process.pid), String(ms)], { stdio: ["ignore", "pipe", "ignore"] });
+    let buf = "";
+    child.stdout.on("data", (chunk) => { buf += chunk; });
+    child.on("exit", () => {
+      const parts = buf.trim().split(/\s+/);
+      resolve({ bad: Number(parts[0] || "0"), perl: Number(parts[1] || "0") });
+    });
   });
 }
