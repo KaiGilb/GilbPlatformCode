@@ -2,8 +2,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createClaudeCodeClient,
+  GROK_CODE_NEEDS_UPDATE,
   GROK_EFFORTS,
-  GROK_NO_CODE,
+  GROK_NO_EACH_WRITE,
+  GROK_NO_HELPERS,
   GROK_NOT_READY_ON_BRIDGE,
   ONTOLOGY_NOT_ON_GROK,
   type ClaudeCodeClient,
@@ -129,13 +131,15 @@ describe("GROK constants", () => {
   it("exports the five efforts and the fixed sentences", () => {
     expect([...GROK_EFFORTS]).toEqual(["low", "medium", "high", "xhigh", "max"]);
     expect(GROK_NOT_READY_ON_BRIDGE).toBe("Grok is not ready on your bridge yet. Check that the bridge is running and up to date, then try again.");
-    expect(GROK_NO_CODE).toBe("Grok answers in chat only for now. For code in your folder, use Claude Code or Codex.");
+    expect(GROK_CODE_NEEDS_UPDATE).toBe("Grok cannot work in your folder from this bridge. Update the bridge, or use Claude Code or Codex.");
+    expect(GROK_NO_EACH_WRITE).toBe("This bridge cannot let Grok ask before each change. Update the bridge.");
+    expect(GROK_NO_HELPERS).toBe("Grok does the code work itself. It has no separate coding, writing or reading helper.");
     expect(ONTOLOGY_NOT_ON_GROK).toBe(ONTOLOGY);
   });
 });
 
 describe("the hello parser reads a grok entry with Codex's strictness", () => {
-  it("keeps a good entry, stores codeTurns true as false, drops an unknown effort, and skips a model that does not start with grok-", async () => {
+  it("keeps a good entry, keeps codeTurns as the hello says it, drops an unknown effort, and skips a model that does not start with grok-", async () => {
     const { client } = setup({
       hello: "custom",
       customEngines: [grokEntry({
@@ -157,7 +161,7 @@ describe("the hello parser reads a grok entry with Codex's strictness", () => {
       billing: "grok-subscription",
       account: "grok",
       ready: true,
-      codeTurns: false,
+      codeTurns: true,
       images: true,
       delegateCoding: true,
       installed: true,
@@ -193,6 +197,12 @@ describe("the hello parser reads a grok entry with Codex's strictness", () => {
     expect(entry?.models[0]?.id).toBe("grok-0");
     expect(entry?.models.at(-1)?.id).toBe("grok-49");
     expect(entry?.approvals).toEqual(["session"]);
+  });
+
+  it("keeps codeTurns false, and keeps each-write when the hello lists it", async () => {
+    const { client } = setup({ hello: "custom", customEngines: [grokEntry({ codeTurns: false, approvals: ["session", "each-write"] })] });
+    const entry = (await client.bridgeInfo()).engines?.find((e) => e.id === "grok");
+    expect(entry).toMatchObject({ codeTurns: false, approvals: ["session", "each-write"] });
   });
 });
 
@@ -268,10 +278,14 @@ describe("a Grok turn is sent only when a fresh hello lists a ready grok entry",
 
 describe("a Grok turn is refused on the page before any request", () => {
   it.each([
-    [{ mode: "code" as const }, GROK_NO_CODE],
-    [{ helpers: { writing: "grok-4" } }, GROK_NO_CODE],
-    [{ helperEfforts: { writing: "low" } }, GROK_NO_CODE],
-    [{ delegateCoding: true }, GROK_NO_CODE],
+    [{ helpers: { writing: "grok-4" } }, GROK_NO_HELPERS],
+    [{ helpers: { coding: "grok-4" } }, GROK_NO_HELPERS],
+    [{ helpers: { reading: "grok-4" } }, GROK_NO_HELPERS],
+    [{ helpers: { coding: { engine: "codex", model: "gpt-5" } } }, GROK_NO_HELPERS],
+    [{ helperEfforts: { writing: "low" } }, GROK_NO_HELPERS],
+    [{ helperEfforts: { coding: "max" } }, GROK_NO_HELPERS],
+    [{ helperEfforts: { reading: "low" } }, GROK_NO_HELPERS],
+    [{ delegateCoding: true }, GROK_NO_HELPERS],
     [{ model: "gpt-5" }, "That model is not allowed."],
     [{ model: "grok" }, "That model is not allowed."],
     [{ model: "claude-opus-5" }, "That model is not allowed."],
@@ -421,7 +435,8 @@ describe("a hand-off of a Grok turn stays on Grok", () => {
     await listed.run();
     expect(listed.mains()[0]).toMatchObject({ engine: "grok", model: "grok-4" });
     expect(listed.nested()[0]).not.toHaveProperty("engine");
-    expect(listed.nested()[0]).toMatchObject({ parentTurnId: "t1", model: "grok-4" });
+    expect(listed.nested()[0]).not.toHaveProperty("approvals");
+    expect(listed.nested()[0]).toMatchObject({ parentTurnId: "t1", parentCallId: "c1", model: "grok-4" });
     expect(listed.nested()[0]?.model).not.toBe("opus");
 
     const claudeName = hopSetup([TOOL("read_record")], { "Agent.Writing": "opus" });
@@ -504,5 +519,283 @@ describe("research stays off on Grok", () => {
     await client.sendTurn(U, { thread: "T", engine: "grok", model: "grok-4", onApproval: async () => true });
     const names = (turns()[0]?.body?.tools as { name: string }[]).map((t) => t.name);
     expect(names).toEqual(["list_vaults"]);
+  });
+
+  it("a code turn does not list research either, and does not ask", async () => {
+    const asked = vi.fn(async () => true);
+    const { client, turns } = setup({
+      ctx: { system: "S", tools: [TOOL("list_vaults"), TOOL("ask_agent_research")], research: { v: 1, tool: TOOL("ask_agent_research") } },
+    });
+    await client.sendTurn(U, { thread: "T", engine: "grok", mode: "code", model: "grok-4", onApproval: asked });
+    const names = (turns()[0]?.body?.tools as { name: string }[]).map((t) => t.name);
+    expect(names).toEqual(["list_vaults"]);
+    expect(asked).not.toHaveBeenCalled();
+  });
+});
+
+describe("a Grok code turn", () => {
+  const BOTH = ["session", "each-write"] as const;
+  const ready = () => grokEntry({ codeTurns: true, approvals: [...BOTH], delegateCoding: false });
+  const GIT = { authorName: "Ada", authorEmail: "ada@example.test" };
+  const SHA = "a".repeat(40);
+
+  it("codeTurns true sends the code body, and never live, helpers, helperEfforts or delegateCoding", async () => {
+    const { client, turns } = setup({ hello: "custom", customEngines: [ready()] });
+    await client.sendTurn(U, {
+      thread: "T",
+      engine: "grok",
+      mode: "code",
+      approval: "session",
+      project: "app",
+      model: "grok-4",
+      effort: "max",
+      gitIdentity: GIT,
+      live: true,
+      delegateCoding: false,
+    });
+    expect(turns()[0]?.body).toEqual({
+      prompt: "hi",
+      history: "",
+      system: "S",
+      tools: [TOOL("list_vaults")],
+      mode: "code",
+      approval: "session",
+      project: "app",
+      model: "grok-4",
+      effort: "max",
+      gitIdentity: GIT,
+      engine: "grok",
+    });
+  });
+
+  it("each-write is sent when the entry lists it, and is refused when it does not", async () => {
+    const allowed = setup({ hello: "custom", customEngines: [ready()] });
+    await allowed.client.sendTurn(U, { thread: "T", engine: "grok", mode: "code", approval: "each-write", project: "app", model: "grok-4", gitIdentity: GIT });
+    expect(allowed.turns()[0]?.body).toEqual({
+      prompt: "hi",
+      history: "",
+      system: "S",
+      tools: [TOOL("list_vaults")],
+      mode: "code",
+      approval: "each-write",
+      project: "app",
+      model: "grok-4",
+      gitIdentity: GIT,
+      engine: "grok",
+    });
+
+    const refused = setup({ hello: "custom", customEngines: [grokEntry({ codeTurns: true, approvals: ["session"] })] });
+    await expect(refused.client.sendTurn(U, { thread: "T", engine: "grok", mode: "code", approval: "each-write" })).rejects.toMatchObject({
+      name: "ClaudeCodeBridgeError",
+      status: 400,
+      message: GROK_NO_EACH_WRITE,
+    });
+    expect(refused.turns()).toEqual([]);
+    expect(refused.calls.some((c) => c.url === CONTEXT_URL)).toBe(false);
+  });
+
+  it.each([
+    ["codeTurns false", grokEntry({ codeTurns: false }), GROK_CODE_NEEDS_UPDATE],
+    ["codeTurns missing", (() => { const e = grokEntry(); delete (e as { codeTurns?: unknown }).codeTurns; return e; })(), GROK_NOT_READY_ON_BRIDGE],
+    ["not ready", grokEntry({ ready: false, reason: "Grok is not signed in." }), GROK_NOT_READY_ON_BRIDGE],
+  ] as const)("%s is refused and no turn request is made", async (_name, entry, message) => {
+    const { client, calls, turns } = setup({ hello: "custom", customEngines: [entry] });
+    await expect(client.sendTurn(U, { thread: "T", engine: "grok", mode: "code", approval: "each-write", model: "grok-4" })).rejects.toMatchObject({
+      name: "ClaudeCodeBridgeError",
+      status: 400,
+      message,
+    });
+    expect(turns()).toEqual([]);
+    expect(calls.some((c) => c.url === CONTEXT_URL)).toBe(false);
+  });
+
+  it("a hello that changes to codeTurns false between two sends refuses the second and makes no second turn request", async () => {
+    let codeTurns = true;
+    const calls: { url: string; body: Record<string, unknown> | null }[] = [];
+    const client = createClaudeCodeClient({
+      principal: PRINCIPAL,
+      platformOrigin: PLATFORM,
+      bridgeUrl: BRIDGE,
+      getAuthHeaders: async () => ({}),
+      storage: memoryStorage(),
+    });
+    client.save("s3cret");
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit = {}) => {
+      const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+      calls.push({ url, body });
+      if (url === CONTEXT_URL) return json(200, { system: "S", tools: [TOOL("list_vaults")] });
+      if (url === `${BRIDGE}/v1/hello`) {
+        return json(200, {
+          bridge: "gilb-claude-code-bridge",
+          build: "0.12.0",
+          update: { supported: true, supervised: false, canWrite: true, busy: false },
+          engines: [grokEntry({ codeTurns, approvals: ["session"], delegateCoding: false })],
+        });
+      }
+      if (url === `${BRIDGE}/v1/turn`) {
+        return sse([["start", { ok: true, turnId: "t1" }], ["message", { role: "assistant", content: "done", model: "grok-4", engine: "grok" }]]);
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    await client.sendTurn(U, { thread: "T", engine: "grok", mode: "code", model: "grok-4" });
+    codeTurns = false;
+    await expect(client.sendTurn(U, { thread: "T2", engine: "grok", mode: "code", model: "grok-4" })).rejects.toMatchObject({
+      status: 400,
+      message: GROK_CODE_NEEDS_UPDATE,
+    });
+    expect(calls.filter((c) => c.url === `${BRIDGE}/v1/turn`)).toHaveLength(1);
+  });
+
+  it("an approval question on the stream is answered yes and no", async () => {
+    const ASK: [string, unknown] = ["approval_request", { id: "aaaaaaaaaaaaaaaa", tool: "Bash", summary: "ls", detail: "List files" }];
+    const posts: Record<string, unknown>[] = [];
+    const asked: unknown[] = [];
+    const run = async (allow: boolean) => {
+      const client = createClaudeCodeClient({
+        principal: PRINCIPAL,
+        platformOrigin: PLATFORM,
+        bridgeUrl: BRIDGE,
+        getAuthHeaders: async () => ({}),
+        storage: memoryStorage(),
+      });
+      client.save("s3cret");
+      vi.stubGlobal("fetch", async (url: string, init: RequestInit = {}) => {
+        const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+        if (url === CONTEXT_URL) return json(200, { system: "S", tools: [TOOL("list_vaults")] });
+        if (url === `${BRIDGE}/v1/hello`) {
+          return json(200, {
+            bridge: "gilb-claude-code-bridge",
+            build: "0.12.0",
+            update: { supported: true, supervised: false, canWrite: true, busy: false },
+            engines: [ready()],
+          });
+        }
+        if (url === `${BRIDGE}/v1/turn`) {
+          return sse([["start", { ok: true, turnId: "t1" }], ASK, ["message", { role: "assistant", content: "done", model: "grok-4", engine: "grok" }]]);
+        }
+        if (url === `${BRIDGE}/v1/approval`) {
+          posts.push(body ?? {});
+          return json(200, { ok: true });
+        }
+        throw new Error(`unexpected ${url}`);
+      });
+      await client.sendTurn(U, {
+        thread: "T",
+        engine: "grok",
+        mode: "code",
+        approval: "each-write",
+        onApproval: (req) => {
+          asked.push(req);
+          return Promise.resolve(allow);
+        },
+      });
+    };
+    await run(true);
+    await run(false);
+    expect(asked).toEqual([
+      { id: "aaaaaaaaaaaaaaaa", tool: "Bash", summary: "ls", detail: "List files" },
+      { id: "aaaaaaaaaaaaaaaa", tool: "Bash", summary: "ls", detail: "List files" },
+    ]);
+    expect(posts).toEqual([
+      { turnId: "t1", id: "aaaaaaaaaaaaaaaa", allow: true },
+      { turnId: "t1", id: "aaaaaaaaaaaaaaaa", allow: false },
+    ]);
+  });
+
+  it("a hand-off of a code turn carries approvals 1 and the parent call id; its question reaches onApproval", async () => {
+    const calls: { url: string; body: Record<string, unknown> | null }[] = [];
+    const asked: Record<string, unknown>[] = [];
+    const client = createClaudeCodeClient({
+      principal: PRINCIPAL,
+      platformOrigin: PLATFORM,
+      bridgeUrl: BRIDGE,
+      getAuthHeaders: async () => ({}),
+      storage: memoryStorage(),
+    });
+    client.save("s3cret");
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit = {}) => {
+      const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+      calls.push({ url, body });
+      if (url === CONTEXT_URL) return json(200, { system: "S", tools: [TOOL("run_named_role")] });
+      if (url === TOOL_URL) {
+        return json(200, body?.name === "hop_done" ? { result: "{}" } : { hop: { id: "h1", via: "run_named_role", role: "Agent.Coder", task: "do it", system: "You are Agent.Coder.", tools: [], answer: { role: "Agent.Coder" } } });
+      }
+      if (url === `${BRIDGE}/v1/hello`) {
+        return json(200, {
+          bridge: "gilb-claude-code-bridge",
+          build: "0.12.0",
+          update: { supported: true, supervised: false, canWrite: true, busy: false },
+          engines: [ready()],
+        });
+      }
+      if (url === `${BRIDGE}/v1/turn`) {
+        if (body?.parentTurnId !== undefined) {
+          return sse([
+            ["start", { ok: true, turnId: "n1" }],
+            ["approval_request", { id: "bbbbbbbbbbbbbbbb", tool: "Write", summary: "a.txt" }],
+            ["message", { role: "assistant", content: "nested", model: "grok-4" }],
+          ]);
+        }
+        return sse([
+          ["start", { ok: true, turnId: "t1" }],
+          ["tool_request", { id: "c1", name: "run_named_role", arguments: "{}" }],
+          ["message", { role: "assistant", content: "done", model: "grok-4", engine: "grok" }],
+        ]);
+      }
+      if (url === `${BRIDGE}/v1/approval`) return json(200, { ok: true });
+      return json(200, {});
+    });
+    await client.sendTurn(U, {
+      thread: "T",
+      engine: "grok",
+      mode: "code",
+      approval: "each-write",
+      onApproval: (req) => {
+        asked.push(req as unknown as Record<string, unknown>);
+        return Promise.resolve(true);
+      },
+    });
+    const nested = calls.find((c) => c.url === `${BRIDGE}/v1/turn` && c.body?.parentTurnId !== undefined)?.body;
+    expect(nested).toMatchObject({ parentTurnId: "t1", parentCallId: "c1", approvals: 1, prompt: "do it" });
+    expect(nested).not.toHaveProperty("engine");
+    expect(nested).not.toHaveProperty("mode");
+    expect(asked).toEqual([{ id: "bbbbbbbbbbbbbbbb", tool: "Write", summary: "a.txt", hop: true, role: "Agent.Coder" }]);
+    const posted = calls.find((c) => c.url === `${BRIDGE}/v1/approval`)?.body;
+    expect(posted).toEqual({ turnId: "n1", id: "bbbbbbbbbbbbbbbb", allow: true });
+  });
+
+  it("git_saved and files_changed on the stream reach the handlers", async () => {
+    const evs: { event: string; data: unknown }[] = [];
+    const client = createClaudeCodeClient({
+      principal: PRINCIPAL,
+      platformOrigin: PLATFORM,
+      bridgeUrl: BRIDGE,
+      getAuthHeaders: async () => ({}),
+      storage: memoryStorage(),
+    });
+    client.save("s3cret");
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit = {}) => {
+      if (url === CONTEXT_URL) return json(200, { system: "S", tools: [TOOL("list_vaults")] });
+      if (url === `${BRIDGE}/v1/hello`) {
+        return json(200, {
+          bridge: "gilb-claude-code-bridge",
+          build: "0.12.0",
+          update: { supported: true, supervised: false, canWrite: true, busy: false },
+          engines: [ready()],
+        });
+      }
+      if (url === `${BRIDGE}/v1/turn`) {
+        return sse([
+          ["start", { ok: true, turnId: "t1" }],
+          ["files_changed", { added: ["a.txt"], changed: [], removed: [], addedCount: 1, changedCount: 0, removedCount: 0, truncated: false }],
+          ["git_saved", { commit: SHA, files: ["a.txt"], skipped: [], pushed: "no-link" }],
+          ["message", { role: "assistant", content: "done", model: "grok-4", engine: "grok" }],
+        ]);
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    await client.sendTurn(U, { thread: "T", engine: "grok", mode: "code", onEvent: (e) => evs.push(e) });
+    expect(evs).toContainEqual({ event: "files_changed", data: { added: ["a.txt"], changed: [], removed: [], addedCount: 1, changedCount: 0, removedCount: 0, truncated: false } });
+    expect(evs).toContainEqual({ event: "git_saved", data: { commit: SHA, files: ["a.txt"], skipped: [], pushed: "no-link" } });
   });
 });
