@@ -488,15 +488,35 @@ describe("Grok on the bridge", () => {
     const hop = await turn(secret, { engine: "grok", prompt: "HOP-TURN answer", system: "You are the hop.", parentTurnId: parent.turnId, parentCallId: call.id });
     expect(hop.message).toMatchObject({ content: "HOP-ANSWER", engine: "grok", model: "grok-5", effort: "low", payer: "person-grok" });
     expect(hop.message.usage).toBeUndefined();
+    const rich = await turn(secret, { engine: "grok", prompt: "HOP-TURN standard", system: "You are the hop.", parentTurnId: parent.turnId, parentCallId: call.id, tools: [tool("read_record")] });
+    expect(rich.message.content).toBe("HOP-ANSWER");
     await postResult(parent.turnId, call.id, hop.message.content);
     await parent.done;
     expect(parent.events.find((e) => e[0] === "message")[1].content).toBe("HOP-ANSWER");
     const text = rows().filter((r) => (r.method === "session/new" || r.method === "session/resume") && r.overrideChars > 0);
     const main = text.find((r) => r.overrideHasMain === true);
-    const nested = text.find((r) => r.overrideHasDepth === true);
+    const nested = text.find((r) => r.overrideHasList === false);
+    const withStandard = text.find((r) => r.overrideHasDepth === true);
     expect(main).toMatchObject({ overrideHasGrok: true, overrideHasChat: true, overrideHasDepth: false, overrideHasList: true, overrideHasNamed: true });
-    expect(nested).toMatchObject({ overrideHasGrok: true, overrideHasChat: true, overrideHasMain: false, overrideHasList: false, overrideHasNamed: false });
+    expect(nested).toMatchObject({ overrideHasGrok: true, overrideHasChat: false, overrideHasDepth: false, overrideHasMain: false, overrideHasList: false, overrideHasNamed: false });
+    expect(withStandard).toMatchObject({ overrideHasGrok: true, overrideHasChat: true, overrideHasDepth: true, overrideHasMain: false, overrideHasList: true, overrideHasNamed: false });
     expect(rows().some((r) => r.method === "session/new" && r.overrideChars === 0)).toBe(true);
+  });
+
+  itPosix("a chat turn is told the hand-off sentence only when it has run_named_role", async () => {
+    await startBridge();
+    await waitGrok();
+    const none = await turn(secret, { engine: "grok", prompt: "none", tools: [] });
+    const standard = await turn(secret, { engine: "grok", prompt: "standard", tools: [tool("find_standard")] });
+    const role = await turn(secret, { engine: "grok", prompt: "role", tools: [tool("run_named_role")] });
+    expect([none.status, standard.status, role.status]).toEqual([200, 200, 200]);
+    const text = rows().filter((r) => r.method === "session/new" && r.overrideChars > 0);
+    const bare = text.find((r) => r.overrideHasList === false);
+    const mid = text.find((r) => r.overrideHasList === true && r.overrideHasNamed === false);
+    const named = text.find((r) => r.overrideHasNamed === true);
+    expect(bare).toMatchObject({ overrideHasChat: true, overrideHasMain: false, overrideHasDepth: false, overrideHasGrok: true });
+    expect(mid).toMatchObject({ overrideHasChat: true, overrideHasMain: false, overrideHasDepth: false, overrideHasGrok: true });
+    expect(named).toMatchObject({ overrideHasChat: true, overrideHasMain: true, overrideHasDepth: false, overrideHasGrok: true });
   });
 
   itPosix("four hand-offs at once share one private home", async () => {

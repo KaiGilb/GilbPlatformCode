@@ -230,7 +230,7 @@ it("sends the fresh part of Grok's input, and drops a cached count larger than t
   expect(grokSaidNo("Use the other file")).toBe(`Use the other file\n${GROK_SAID_NO}`);
   const added = grokCodeAddedText({ standards: "", git: "Keep the git line.", appFolder: "", preview: "", handoff: "", folderName: "app\u0001", folderTop: "The top of the folder is empty." });
   expect(added).toContain("The folder is named app.");
-  expect(added).toContain("Your own working directory is an empty folder with nothing to find, and there is nothing to look for outside.");
+  expect(added).toContain("Your own working directory is an empty folder with nothing to find, and there is nothing to look for outside. Start with the work.");
   expect(added).toContain("The top of the folder is empty.");
   expect(added).toContain("Read and write several files in one step, and run the test in the same step as the last write when you can.");
   expect(added).toContain("Keep the git line.");
@@ -290,10 +290,11 @@ itDarwin("a code turn writes inside the folder, refuses the outside and a bad ty
   expect(listed.write.startsWith("Write a file in the project folder")).toBe(true);
   expect(listed.write).not.toBe("page");
   const overs = rows().filter((r) => r.method === "session/new" && r.overrideChars > 0);
-  expect(overs.some((r) => r.overrideHasCode && r.overrideHasOutside && r.overrideHasBox && r.overrideHasGit && r.overrideHasApp && r.overrideHasMain && !r.overrideHasChat && !r.overrideHasView && !r.overrideHasPlaywright && !r.overrideHasNpm)).toBe(true);
+  expect(overs.some((r) => r.overrideHasCode && r.overrideHasOutside && r.overrideHasBox && r.overrideHasGit && r.overrideHasApp && !r.overrideHasMain && !r.overrideHasChat && !r.overrideHasView && !r.overrideHasPlaywright && !r.overrideHasNpm)).toBe(true);
   const told = overs.find((r) => r.overrideHasCode && typeof r.override === "string").override;
   expect(told).toContain("The folder is named app.");
-  expect(told).toContain("Your own working directory is an empty folder with nothing to find, and there is nothing to look for outside.");
+  expect(told).toContain("Your own working directory is an empty folder with nothing to find, and there is nothing to look for outside. Start with the work.");
+  expect(told).not.toContain("Follow your own agent's steps");
   expect(told).toContain("Read and write several files in one step, and run the test in the same step as the last write when you can.");
   expect(told).toContain("gilb__code_write(path, content)");
   expect(told).toContain("gilb__code_run(command, timeout_seconds?, background?)");
@@ -396,11 +397,35 @@ itDarwin("a hand-off copies the folder only when approvals is 1, and two wait in
   expect(plain.status).toBe(200);
   expect(fs.existsSync(path.join(app, "hop.txt"))).toBe(false);
   expect(rows().some((r) => r.event === "gilb-call" && String(r.text).includes("Unknown tool"))).toBe(true);
-  expect(rows().some((r) => r.method === "session/new" && r.overrideHasChat === true && r.overrideHasCode === false)).toBe(true);
+  const plainRow = rows().find((r) => r.method === "session/new" && r.overrideHasCode === false && typeof r.override === "string");
+  expect(plainRow).toMatchObject({ overrideHasChat: false, overrideHasDepth: false, overrideHasMain: false });
+  expect(plainRow.override).not.toContain("Use only the gilb tools");
+  expect(plainRow.override).not.toContain("Fill in every field");
+  expect(plainRow.override).not.toContain("Hands off to");
+  expect(plainRow.override).toContain("gilb__read_record");
   const coded = await turn({ engine: "grok", prompt: "CODE-HOP with", approvals: 1, parentTurnId: parent.turnId, parentCallId: call.id });
   expect(coded.status, JSON.stringify(coded.json ?? coded.error)).toBe(200);
   expect(fs.readFileSync(path.join(app, "hop.txt"), "utf8")).toBe("hopped\n");
-  expect(rows().some((r) => r.method === "session/new" && r.overrideHasCode === true && r.overrideHasDepth === true && r.overrideHasChat === false && r.overrideHasGit === true)).toBe(true);
+  const bareHop = rows().find((r) => r.method === "session/new" && r.overrideHasCode === true && r.overrideHasMain === false && r.overrideHasDepth === false && typeof r.override === "string");
+  expect(bareHop).toMatchObject({ overrideHasChat: false, overrideHasGit: true });
+  expect(bareHop.override).toContain("nothing to look for outside. Start with the work.");
+  expect(bareHop.override).not.toContain("Fill in every field");
+  expect(bareHop.override).not.toContain("You work for the turn that asked for you");
+  expect(bareHop.override).not.toContain("Hands off to");
+  const standards = await turn({ engine: "grok", prompt: "CODE-HOP standards", approvals: 1, parentTurnId: parent.turnId, parentCallId: call.id, tools: [tool("read_record")] });
+  expect(standards.status, JSON.stringify(standards.json ?? standards.error)).toBe(200);
+  const rich = rows().find((r) => r.method === "session/new" && r.overrideHasCode === true && r.overrideHasDepth === true && typeof r.override === "string");
+  expect(rich).toMatchObject({ overrideHasMain: false, overrideHasChat: false, overrideHasGit: true });
+  expect(rich.override).toContain("You work for the turn that asked for you");
+  expect(rich.override).toContain("Fill in every field");
+  expect(rich.override).toContain('When your instructions say "Hands off to" a standard, read that standard with the gilb tools');
+  expect(rich.override).toContain("open them with the platform tools (find_standard or read_record)");
+  expect(rich.override).not.toContain("Follow your own agent's steps");
+  expect(rich.override).not.toContain("hand the job to its coding agent");
+  expect(rich.override).toContain("Start with the work.");
+  const parentTold = rows().find((r) => r.method === "session/new" && r.overrideHasMain === true && r.overrideHasCode === true);
+  expect(parentTold.override).toContain("Follow your own agent's steps");
+  expect(parentTold.overrideHasDepth).toBe(false);
   await fetch(`${base}/v1/tool-result`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify({ turnId: parent.turnId, id: call.id, result: "done", isError: false }) });
   await parent.done;
 
@@ -764,7 +789,7 @@ itDarwin("one step runs side by side, and a command sees the writes that arrived
   const told = rows().find((r) => r.method === "session/new" && typeof r.override === "string" && r.override.includes("gilb__code_write(path, content)")).override;
   const block = /<<<\n([\s\S]*?)\n>>>/.exec(told)[1].split("\n");
   expect(told).toContain("The folder is named app.");
-  expect(told).toContain("nothing to look for outside.");
+  expect(told).toContain("nothing to look for outside. Start with the work.");
   expect(block).toContain("ok.txt");
   expect(block).toContain("src/");
   expect(block.some((n) => n.includes("\u0001") || n.includes("bad"))).toBe(false);
@@ -833,6 +858,8 @@ itDarwin("one step runs side by side, and a command sees the writes that arrived
   expect(names).toHaveLength(60);
   expect(again).toContain("There are more names than this list shows.");
   expect(again).toContain("find_standard or read_record");
+  expect(again).not.toContain("Follow your own agent's steps");
+  expect(again).toContain("nothing to look for outside. Start with the work.");
 });
 
 itPosix("a Claude turn and a Codex turn get Unknown tool for a code tool, and no file", async () => {

@@ -10197,7 +10197,7 @@ function grokSaidNo(message) {
 function grokCodeAddedText(bits) {
     const head = "You work in the chosen folder through these code tools: gilb__code_run, gilb__code_output, gilb__code_stop, gilb__code_read, gilb__code_write, gilb__code_edit, gilb__code_list, gilb__code_search. Call each one with use_tool. Nothing outside the folder can be written. Full computer access does not widen this: you stay inside the folder's box.";
     const name = typeof bits.folderName === "string" ? bits.folderName.replace(/[\u0000-\u001f\u007f]/g, "").trim() : "";
-    const where = `${name ? `The folder is named ${name}. ` : ""}code_run and every path start in that folder. Your own working directory is an empty folder with nothing to find, and there is nothing to look for outside.`;
+    const where = `${name ? `The folder is named ${name}. ` : ""}code_run and every path start in that folder. Your own working directory is an empty folder with nothing to find, and there is nothing to look for outside. Start with the work.`;
     const several = "Read and write several files in one step, and run the test in the same step as the last write when you can.";
     const parts = [head, where];
     if (typeof bits.folderTop === "string" && bits.folderTop.trim())
@@ -22721,18 +22721,26 @@ function grokFolderTop(folder) {
 }
 /**
  * The page's system text, then what this Grok turn is told, then Grok's own sentence about gilb tools, then each tool's arguments.
- * A chat turn (no `code`) keeps the Codex chat sentences. A code turn is told the code tools with their arguments, where the folder is,
- * and that the folder's box does not widen. The standards sentence is left out when this turn has none of find_standard, read_record and run_named_role.
+ * A chat turn keeps the Codex chat sentence, except a hand-off that has none of find_standard, read_record and run_named_role.
+ * The main hand-off sentence is included only when this turn's tools include run_named_role. A hand-off's sentences that speak of
+ * standards are included only when this turn has one of those three. A code turn is told the code tools with their arguments, where
+ * the folder is, and that the folder's box does not widen. The standards sentence is left out when this turn has none of the three.
  */
 function grokSystemText(system, mainTurn, handOffTurn, tools = [], code) {
     const page = code ? tools.filter((t) => !GROK_CODE_TOOLS.includes(t.name)) : tools;
     const listed = code ? [...describeCodeTools().map((t) => ({ name: t.name, inputSchema: t.inputSchema, description: t.description, code: true })), ...page] : page;
     const list = `${GROK_TOOL_SENTENCE}${grokToolListSentence(listed)}`;
-    if (!code)
-        return `${codexDeveloperInstructions(system, {}, false, mainTurn, handOffTurn)}\n\n${list}`;
+    const hasRole = tools.some((t) => t.name === "run_named_role");
     const hasStandards = ["find_standard", "read_record", "run_named_role"].some((n) => tools.some((t) => t.name === n));
+    if (!code) {
+        const chat = handOffTurn && !hasStandards ? "" : CODEX_CHAT_SENTENCE;
+        const hand = mainTurn && hasRole ? CODEX_MAIN_HANDOFF_SENTENCE : "";
+        const depth = handOffTurn && hasStandards ? CODEX_AGENT_DEPTH_SENTENCE : "";
+        const head = [chat, hand, depth].filter((p) => p.length > 0).join(" ");
+        return `${system}\n\n${head ? `${head}\n\n` : ""}${list}`;
+    }
     const standards = hasStandards ? (mainTurn ? CODER_STANDARDS_MAIN_SENTENCE : handOffTurn ? CODEX_HOP_STANDARDS_SENTENCE : CODER_STANDARDS_SENTENCE) : "";
-    const handoff = handOffTurn ? `${CODEX_HOP_CODE_SENTENCE} ${CODEX_AGENT_DEPTH_SENTENCE}` : mainTurn ? CODEX_MAIN_HANDOFF_SENTENCE : "";
+    const handoff = handOffTurn && hasStandards ? `${CODEX_HOP_CODE_SENTENCE} ${CODEX_AGENT_DEPTH_SENTENCE}` : mainTurn && hasRole ? CODEX_MAIN_HANDOFF_SENTENCE : "";
     const place = code.folder ? grokFolderTop(code.folder) : { name: "", top: "" };
     const added = grokCodeAddedText({ standards, git: GIT_SENTENCE, appFolder: code.noProject ? APP_FOLDER_SENTENCE : "", preview: code.preview, handoff, folderName: place.name, folderTop: place.top });
     return `${system}\n\n${added}\n\n${list}`;

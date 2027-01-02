@@ -55,7 +55,7 @@ export function grokSaidNo(message: string): string {
 export function grokCodeAddedText(bits: GrokCodeTextBits): string {
   const head = "You work in the chosen folder through these code tools: gilb__code_run, gilb__code_output, gilb__code_stop, gilb__code_read, gilb__code_write, gilb__code_edit, gilb__code_list, gilb__code_search. Call each one with use_tool. Nothing outside the folder can be written. Full computer access does not widen this: you stay inside the folder's box.";
   const name = typeof bits.folderName === "string" ? bits.folderName.replace(/[\u0000-\u001f\u007f]/g, "").trim() : "";
-  const where = `${name ? `The folder is named ${name}. ` : ""}code_run and every path start in that folder. Your own working directory is an empty folder with nothing to find, and there is nothing to look for outside.`;
+  const where = `${name ? `The folder is named ${name}. ` : ""}code_run and every path start in that folder. Your own working directory is an empty folder with nothing to find, and there is nothing to look for outside. Start with the work.`;
   const several = "Read and write several files in one step, and run the test in the same step as the last write when you can.";
   const parts = [head, where];
   if (typeof bits.folderTop === "string" && bits.folderTop.trim()) parts.push(bits.folderTop.trim());
