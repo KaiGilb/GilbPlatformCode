@@ -50,6 +50,12 @@ const until = async (fn, ms = 30000) => {
   throw new Error("timed out waiting");
 };
 const dead = (pid) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+const pidOf = (file) => until(() => {
+  try {
+    const n = Number(fs.readFileSync(file, "utf8"));
+    return n > 1 ? n : null;
+  } catch { return null; }
+}, 120000);
 const readRows = (file) => {
   if (!file || !fs.existsSync(file)) return [];
   return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).flatMap((l) => {
@@ -96,6 +102,7 @@ async function start(extra = {}) {
     CODEX_HOME: path.join(dir, "codex-home"),
     XAI_API_KEY: "GROK-CANARY-VALUE",
     ...(extra.env ?? {}),
+    ...(extra.urlFile ? { FAKE_GROK_URL_FILE: path.join(dir, "urls.txt") } : {}),
   };
   const keep = [...new Set([...Object.keys(envBox).filter((n) => n.startsWith("FAKE_GROK_") || n.startsWith("FAKE_CODEX_") || n.startsWith("FAKE_CLAUDE_")), "FAKE_GROK_HANG"])];
   bridge = createBridge({
@@ -111,6 +118,7 @@ async function start(extra = {}) {
     ...(extra.diag ? { diag: true } : {}),
     ...(extra.fullAccess ? { fullAccess: true } : {}),
     ...(extra.grokSelfTest ? { grokSelfTest: extra.grokSelfTest } : {}),
+    ...(extra.now ? { now: extra.now } : {}),
     ...(extra.codePlatform ? { codePlatform: extra.codePlatform } : {}),
     ...(extra.workspace === false ? {} : { workspace: app }),
     platformOpts: { ...(extra.platform ? { platform: extra.platform } : {}), grokKeepEnv: keep, ...(extra.codex ? { codexKeepEnv: keep } : {}) },
@@ -332,10 +340,7 @@ itDarwin("Stop during a detached child leaves no process, and a late call runs n
   ]) });
   await waitGrok();
   const t = await openTurn({ engine: "grok", mode: "code", prompt: "CODE-TURN stop" });
-  const pidFile = path.join(app, "child.pid");
-  await until(() => fs.existsSync(pidFile), 120000);
-  const pid = Number(fs.readFileSync(pidFile, "utf8"));
-  expect(pid).toBeGreaterThan(1);
+  const pid = await pidOf(path.join(app, "child.pid"));
   const res = await fetch(`${base}/v1/turn/cancel`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify({ turnId: t.turnId }) });
   expect((await res.json()).cancelled).toBe(true);
   await until(() => dead(pid), 20000);
@@ -448,6 +453,226 @@ itDarwin("--diag logs times and tool names only", async () => {
   expect(diag.some((l) => l.startsWith("grok diag tool name=gilb__code_write ms="))).toBe(true);
   expect(diag.some((l) => /^grok diag end rounds=\d+ total=\d+$/.test(l))).toBe(true);
   expect(diag.every((l) => !l.includes(app) && !l.includes(dir) && !l.includes("d.txt"))).toBe(true);
+});
+
+const childPy = (token) => `import os,time; p=os.fork(); (os.setsid(), open('child.pid','w').write(str(os.getpid())), time.sleep(300)) if p==0 else open('parent.tok','w').write('${token}')`;
+const psHas = (token) => execFileSync("ps", ["-ax", "-o", "command="], { encoding: "utf8" }).includes(token);
+
+itDarwin("a failed resume retries, the second run writes and leaves a detached child, and a late call from the first run does not reach it", async () => {
+  const token = `gretry${process.pid}${Date.now()}`;
+  const windowPy = "import time; open('run2.txt','w').write('1'); time.sleep(4)";
+  await start({
+    urlFile: true,
+    env: { FAKE_GROK_RESUME_FAIL: "1" },
+    calls: calls([
+      { name: "code_run", arguments: { command: `python3 -c ${JSON.stringify(windowPy)}` } },
+      { name: "code_write", arguments: { path: "retry.txt", content: "yes\n" } },
+      { name: "code_run", arguments: { command: `python3 -c ${JSON.stringify(childPy(token))}` } },
+    ]),
+  });
+  await waitGrok();
+  const t = await openTurn({ engine: "grok", mode: "code", prompt: "CODE-TURN retry", sessionId: "11111111-1111-4111-8111-111111111111" });
+  await until(() => fs.existsSync(path.join(app, "run2.txt")), 120000);
+  const urls = fs.readFileSync(path.join(dir, "urls.txt"), "utf8").trim().split("\n").filter(Boolean);
+  expect(urls.length).toBeGreaterThanOrEqual(2);
+  expect(urls[0]).not.toBe(urls[1]);
+  const late = await fetch(urls[0], {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "code_write", arguments: { path: "late.txt", content: "no\n" } } }),
+  });
+  const lateBody = await late.json();
+  expect(lateBody.result.content[0].text).toContain(GROK_CODE_ENDED);
+  expect(fs.existsSync(path.join(app, "late.txt"))).toBe(false);
+  await t.done;
+  expect(fs.readFileSync(path.join(app, "retry.txt"), "utf8")).toBe("yes\n");
+  const pid = await pidOf(path.join(app, "child.pid"));
+  await until(() => dead(pid), 20000);
+  expect(dead(pid)).toBe(true);
+  expect(psHas(token)).toBe(false);
+});
+
+itDarwin("a message queued during a code turn is a second run whose code_write works, and nothing is left", async () => {
+  const token = `gqueue${process.pid}${Date.now()}`;
+  const holdPy = "open('started.txt','w').write('1'); import time; time.sleep(4)";
+  await start({
+    env: { FAKE_GROK_CODE_CALLS_NEXT: calls([
+      { name: "code_write", arguments: { path: "queued.txt", content: "queued\n" } },
+      { name: "code_run", arguments: { command: `python3 -c ${JSON.stringify(childPy(token))}` } },
+    ]) },
+    calls: calls([{ name: "code_run", arguments: { command: `python3 -c ${JSON.stringify(holdPy)}` } }]),
+  });
+  await waitGrok();
+  const t = await openTurn({ engine: "grok", mode: "code", prompt: "CODE-TURN hold" });
+  await until(() => t.turnId && fs.existsSync(path.join(app, "started.txt")), 120000);
+  const queued = await fetch(`${base}/v1/turns/${t.turnId}/input`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-bridge-secret": secret },
+    body: JSON.stringify({ text: "QUEUE-TURN write the file" }),
+  });
+  expect(queued.status).toBe(409);
+  expect((await queued.json()).queued).toBe(true);
+  await t.done;
+  expect(t.events.find((e) => e[0] === "error")).toBeUndefined();
+  expect(fs.readFileSync(path.join(app, "queued.txt"), "utf8")).toBe("queued\n");
+  const pid = await pidOf(path.join(app, "child.pid"));
+  await until(() => dead(pid), 20000);
+  expect(dead(pid)).toBe(true);
+  expect(psHas(token)).toBe(false);
+});
+
+itDarwin("Stop during the second run leaves nothing", async () => {
+  const token = `gstop2${process.pid}${Date.now()}`;
+  const holdPy = "open('started.txt','w').write('1'); import time; time.sleep(4)";
+  const stayPy = `import os,time; p=os.fork(); (os.setsid(), open('child.pid','w').write(str(os.getpid())), time.sleep(300)) if p==0 else (open('parent.tok','w').write('${token}'), time.sleep(300))`;
+  await start({
+    env: { FAKE_GROK_CODE_CALLS_NEXT: calls([
+      { name: "code_run", arguments: { command: `python3 -c ${JSON.stringify(stayPy)}` } },
+      { name: "code_write", arguments: { path: "late.txt", content: "no\n" } },
+    ]) },
+    calls: calls([{ name: "code_run", arguments: { command: `python3 -c ${JSON.stringify(holdPy)}` } }]),
+  });
+  await waitGrok();
+  const t = await openTurn({ engine: "grok", mode: "code", prompt: "CODE-TURN hold" });
+  await until(() => t.turnId && fs.existsSync(path.join(app, "started.txt")), 120000);
+  const queued = await fetch(`${base}/v1/turns/${t.turnId}/input`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-bridge-secret": secret },
+    body: JSON.stringify({ text: "QUEUE-TURN stay" }),
+  });
+  expect(queued.status).toBe(409);
+  const pid = await pidOf(path.join(app, "child.pid"));
+  const res = await fetch(`${base}/v1/turn/cancel`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify({ turnId: t.turnId }) });
+  expect((await res.json()).cancelled).toBe(true);
+  await until(() => dead(pid), 20000);
+  await t.done;
+  expect(dead(pid)).toBe(true);
+  expect(psHas(token)).toBe(false);
+  expect(fs.existsSync(path.join(app, "late.txt"))).toBe(false);
+});
+
+itDarwin("a slow self-test failure lasts 60 seconds, then hello says code turns are on and the check runs again", async () => {
+  let clock = 5_000_000;
+  let n = 0;
+  let fail = true;
+  await start({
+    now: () => clock,
+    grokSelfTest: async () => {
+      n += 1;
+      if (fail) return { ok: false, reason: "The box could not finish its check." };
+      return { ok: true, skipped: false };
+    },
+  });
+  await waitGrok();
+  await until(async () => (grokOf(await pairedHello()).codeTurns === false ? true : null));
+  const afterFail = n;
+  expect(afterFail).toBeGreaterThan(0);
+  const refused = await turn({ engine: "grok", mode: "code", prompt: "CODE-TURN" });
+  expect(refused.status).toBe(400);
+  expect(refused.json.error).toBe("The box could not finish its check.");
+  expect(n).toBe(afterFail);
+  clock += 59_999;
+  expect(grokOf(await pairedHello()).codeTurns).toBe(false);
+  expect(n).toBe(afterFail);
+  clock += 1;
+  expect(grokOf(await pairedHello()).codeTurns).toBe(true);
+  await until(() => n > afterFail);
+  await until(async () => (grokOf(await pairedHello()).codeTurns === false ? true : null));
+  const mid = n;
+  clock += 60_000;
+  fail = false;
+  expect(grokOf(await pairedHello()).codeTurns).toBe(true);
+  const ran = await turn({ engine: "grok", mode: "code", prompt: "CODE-TURN again" });
+  expect(ran.status, JSON.stringify(ran.json ?? ran.error)).toBe(200);
+  expect(n).toBeGreaterThan(mid);
+});
+
+itDarwin("a failure that cannot change stays after 60 seconds", async () => {
+  const reasons = [
+    "sandbox-exec is not on this Mac, so Code with Grok cannot start.",
+    "Perl is not on this Mac, so the box is unavailable.",
+  ];
+  for (let i = 0; i < reasons.length; i++) {
+    const reason = reasons[i];
+    let clock = 8_000_000;
+    let n = 0;
+    await start({
+      now: () => clock,
+      grokSelfTest: async () => { n += 1; return { ok: false, reason }; },
+    });
+    await waitGrok();
+    await until(async () => (grokOf(await pairedHello()).codeTurns === false ? true : null));
+    const seen = n;
+    clock += 120_000;
+    expect(grokOf(await pairedHello()).codeTurns).toBe(false);
+    expect(n).toBe(seen);
+    const refused = await turn({ engine: "grok", mode: "code", prompt: "CODE-TURN" });
+    expect(refused.status).toBe(400);
+    expect(refused.json.error).toBe(reason);
+    expect(n).toBe(seen);
+    if (i < reasons.length - 1) {
+      expectCleanBoots();
+      await bridge.close();
+      bridge = undefined;
+      const gone = dir;
+      dir = "";
+      await removeTestDir(gone);
+    }
+  }
+});
+
+itPosix("not a Mac stays refused after 60 seconds and the check is not started", async () => {
+  let clock = 9_000_000;
+  let n = 0;
+  await start({ now: () => clock, codePlatform: "linux", grokSelfTest: async () => { n += 1; return { ok: true, skipped: false }; } });
+  const g = await waitGrok();
+  expect(g.codeTurns).toBe(false);
+  clock += 120_000;
+  expect(grokOf(await pairedHello()).codeTurns).toBe(false);
+  const refused = await turn({ engine: "grok", mode: "code", prompt: "CODE-TURN" });
+  expect(refused.status).toBe(400);
+  expect(refused.json.error).toBe(BOX_UNAVAILABLE);
+  expect(n).toBe(0);
+});
+
+itDarwin("two code turns that start together share one check", async () => {
+  let phase = "go";
+  let n = 0;
+  let release = () => {};
+  const held = new Promise((r) => { release = r; });
+  await start({
+    grokSelfTest: async () => {
+      n += 1;
+      if (phase === "hold") await held;
+      return { ok: true, skipped: false };
+    },
+  });
+  await waitGrok();
+  await until(() => n >= 1);
+  await delay(50);
+  phase = "hold";
+  const seen = n;
+  let aDone = false;
+  let bDone = false;
+  const post = () => fetch(`${base}/v1/turn`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-bridge-secret": secret },
+    body: JSON.stringify({ system: "You are the agent.", prompt: "CODE-TURN share", engine: "grok", mode: "code" }),
+  });
+  const a = post().then((r) => { aDone = true; return r; });
+  const b = post().then((r) => { bDone = true; return r; });
+  try {
+    await until(() => n >= seen + 1);
+    await delay(400);
+    expect(n).toBe(seen + 1);
+    expect(aDone).toBe(false);
+    expect(bDone).toBe(false);
+  } finally {
+    release();
+  }
+  const [ra, rb] = await Promise.all([a, b]);
+  await ra.text();
+  await rb.text();
 });
 
 itPosix("a Claude turn and a Codex turn get Unknown tool for a code tool, and no file", async () => {

@@ -302,7 +302,8 @@ async function callCodeTools() {
   }
   let calls = [];
   try {
-    const parsed = JSON.parse(process.env.FAKE_GROK_CODE_CALLS || "[]");
+    const nextRaw = process.env.FAKE_GROK_CODE_CALLS_NEXT;
+    const parsed = JSON.parse(nextRaw && lastPrompt.includes("QUEUE-TURN") ? nextRaw : (process.env.FAKE_GROK_CODE_CALLS || "[]"));
     calls = Array.isArray(parsed) ? parsed : [];
   } catch {
     calls = [];
@@ -619,7 +620,7 @@ async function handle(msg) {
     });
     return;
   }
-  if (msg.method === "session/resume" && script === "unknown-resume") {
+  if (msg.method === "session/resume" && (script === "unknown-resume" || process.env.FAKE_GROK_RESUME_FAIL === "1")) {
     respondError(id, -32603, "Path not found.", { detail: "No such file or directory (os error 2)", code: "FS_NOT_FOUND" });
     return;
   }
@@ -694,6 +695,7 @@ async function onLine(line) {
       if (http && typeof http.url === "string") {
         gilbUrl = http.url;
         gilbHeaders = Array.isArray(http.headers) ? http.headers.filter((h) => h && typeof h.name === "string" && typeof h.value === "string") : [];
+        if (process.env.FAKE_GROK_URL_FILE) fs.appendFileSync(process.env.FAKE_GROK_URL_FILE, `${gilbUrl}\n`);
       }
       rec.serverCount = servers.length;
       rec.headers = !http ? "none" : Array.isArray(http.headers) ? "array" : "absent";

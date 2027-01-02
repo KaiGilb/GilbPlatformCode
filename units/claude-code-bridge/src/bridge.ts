@@ -235,12 +235,18 @@ interface Turn {
   hopQueue?: Turn[];
   /** S-FREE-4a: one promise per code hand-off that has not finished (its walk after the run included). The turn's end waits on them. */
   hopRuns?: Set<Promise<void>>;
-  /** Grok code turn: the locked box its commands run in. Absent on a chat turn and on every other engine. */
+  /** Grok code turn: the box of the latest run. The git save reads alive() on it after that run has closed. Absent on a chat turn. */
   grokBox?: CodeTurn;
-  /** Set when this turn will take no new code-tool call (Stop, the end, a closed page, the bridge closing). */
-  grokCodeClosed?: boolean;
-  /** One close of the box, shared by Stop and the turn's own end. */
-  grokBoxClosing?: Promise<void>;
+  /** The run that owns the latest box. Its close ends that box only, so the next run of this turn can open another. */
+  grokRun?: GrokBoxRun;
+}
+/** One run of a Grok code turn. The turn handler runs again after a failed resume and after a message queued while Grok worked. */
+interface GrokBoxRun {
+  /** In this run's gilb address. A call that still carries another run's token is not given this box. */
+  token: string;
+  box: CodeTurn;
+  closed: boolean;
+  closing?: Promise<void>;
 }
 /** What one research web turn holds: the addresses its searches returned, the pages it opened, the findings it saved, and what waits for an address. */
 interface WebRun {
@@ -13625,7 +13631,7 @@ export interface BridgeOptions {
   pathPlatform?: string | undefined;
   /** TEST-ONLY, undocumented: called in a code turn right after the last folder check and right before the child starts (tests swap the folder here). */
   beforeSpawn?: (() => void) | undefined;
-  /** TEST-ONLY, undocumented: the box self-test for a Grok code turn. Production calls selfTest. A systemic failure is kept and hello says code turns are off. */
+  /** TEST-ONLY, undocumented: the box self-test for a Grok code turn. Production calls selfTest. A systemic failure is kept for 60 seconds (a reason that cannot change stays), and hello says code turns are off while it is kept. */
   grokSelfTest?: ((input: BoxProfileInput) => Promise<SelfTestResult>) | undefined;
   /** TEST-ONLY, undocumented: called in runClaude after the no-folder check and before the folder is compared again (tests swap the folder here, so this check is the one that refuses). */
   beforeRecheck?: (() => void) | undefined;
@@ -15342,7 +15348,7 @@ export function createBridge(opts: BridgeOptions = {}) {
     ];
   }
 
-  function mcpReply(turn: Turn, msg: McpMsg, asHelper = false, space = "p"): unknown {
+  function mcpReply(turn: Turn, msg: McpMsg, asHelper = false, space = "p", runToken = ""): unknown {
     const { id, method, params } = msg;
     const ok = (result: unknown) => ({ jsonrpc: "2.0", id, result });
     const bad = (code: number, message: string) => ({ jsonrpc: "2.0", id, error: { code, message } });
@@ -15406,7 +15412,10 @@ export function createBridge(opts: BridgeOptions = {}) {
       // A code tool is answered here, on every engine. A Grok code turn runs it in the box. Anything else is told it is unknown, and it is never relayed to the page.
       if (grokCodeName) {
         if (turn.engine !== "grok" || !turn.code) return Promise.resolve(bad(-32602, `Unknown tool ${name}`));
-        return answerGrokCodeTool(turn, name, params?.arguments).then(
+        const run = turn.grokRun;
+        // A call from an earlier run still has that run's token. It is answered here and never handed the box that is open now.
+        if (!run || !same(runToken, run.token)) return Promise.resolve(ok({ content: [{ type: "text", text: GROK_CODE_ENDED }], isError: true }));
+        return answerGrokCodeTool(turn, name, params?.arguments, run).then(
           (r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }),
           () => ok({ content: [{ type: "text", text: "The code tool could not answer." }], isError: true }),
         );
@@ -16244,7 +16253,7 @@ export function createBridge(opts: BridgeOptions = {}) {
   }
   const hashOf = (t: string) => crypto.createHash("sha256").update(t).digest("hex");
 
-  async function handleMcp(req: IncomingMessage, res: ServerResponse, turnId: string, token: string) {
+  async function handleMcp(req: IncomingMessage, res: ServerResponse, turnId: string, token: string, runToken = "") {
     // Only the local claude process uses this; a browser must never reach it.
     if (req.headers.origin !== undefined) return json(res, 403, { error: "no browsers here" });
     const turn = turns.get(turnId);
@@ -16293,7 +16302,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         cancelByRpcId(turn, space, only.id);
       });
       try {
-        write(await mcpReply(turn, only, asHelper, space));
+        write(await mcpReply(turn, only, asHelper, space, runToken));
         replied = true;
       } finally {
         clearInterval(timer);
@@ -16311,7 +16320,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         }
         continue;
       }
-      replies.push(await mcpReply(turn, m, asHelper, space));
+      replies.push(await mcpReply(turn, m, asHelper, space, runToken));
     }
     if (replies.length === 0) {
       res.writeHead(202);
@@ -17117,11 +17126,46 @@ export function createBridge(opts: BridgeOptions = {}) {
   const grokWanted = typeof opts.grokBin === "string" && opts.grokBin.length > 0;
   const grokLive = new Set<ChildProcess>();
   const grokTurnByChild = new WeakMap<ChildProcess, Turn>();
-  /** A systemic box failure. Hello keeps saying code turns are off until this bridge process ends. */
-  let grokBoxFail: string | null = null;
-  /** The one hello self-test. Close waits for it so a sandbox child is not left behind. */
+  /** How long a systemic failure that can change is kept. A reason that cannot change stays for this process. */
+  const GROK_BOX_FAIL_MS = 60_000;
+  /** A systemic box failure and when it was seen. Read through {@link grokBoxFailNow}. */
+  let grokBoxFail: { reason: string; at: number } | null = null;
+  /** The hello self-test now running. Close waits for it so a sandbox child is not left behind. */
   let grokBoxHello: Promise<void> | null = null;
+  /** Set once a hello check has been started. Cleared when a failure that can change expires, so the next hello runs the check again. */
   let grokBoxHelloStarted = false;
+  /** The code-turn check now running. Two turns that start together share this one promise. */
+  let grokBoxCheck: Promise<SelfTestResult> | null = null;
+  /** Not a Mac, or sandbox-exec or perl is missing. Nothing later on this computer changes that. */
+  function grokBoxFailPermanent(reason: string): boolean {
+    return reason === BOX_UNAVAILABLE || reason.startsWith("sandbox-exec is not") || reason.startsWith("Perl is not");
+  }
+  /** The failure still in force, or null once a failure that can change is 60 seconds old. */
+  function grokBoxFailNow(): string | null {
+    const kept = grokBoxFail;
+    if (!kept) return null;
+    if (!grokBoxFailPermanent(kept.reason) && now() - kept.at >= GROK_BOX_FAIL_MS) {
+      grokBoxFail = null;
+      grokBoxHelloStarted = false;
+      return null;
+    }
+    return kept.reason;
+  }
+  function keepGrokBoxFail(reason: string): void {
+    if (!grokBoxFailureIsSystemic(reason)) return;
+    grokBoxFail = { reason, at: now() };
+  }
+  /** One running check. A second caller that arrives while it runs gets the same promise and does not start another. */
+  function grokBoxCheckNow(input: BoxProfileInput): Promise<SelfTestResult> {
+    if (grokBoxCheck) return grokBoxCheck;
+    const run = opts.grokSelfTest ?? selfTest;
+    const job = Promise.resolve()
+      .then(() => run(input))
+      .then((r) => r, () => ({ ok: false as const, reason: "The box could not finish its check." }));
+    grokBoxCheck = job;
+    void job.finally(() => { if (grokBoxCheck === job) grokBoxCheck = null; });
+    return job;
+  }
   const grokHomeDir = path.join(opts.stateDir ? path.resolve(opts.stateDir) : workDir, "grok-home");
   let grokHomeReady: { ok: true; profilePath: string } | { ok: false } | null = null;
   const ensureGrokHome = (): { ok: true; profilePath: string } | { ok: false } => {
@@ -17268,8 +17312,9 @@ export function createBridge(opts: BridgeOptions = {}) {
     const account = grokWanted ? (c?.account ?? "unknown") : "unknown";
     const models = grokWanted ? (c?.models ?? []) : [];
     const ready = installed && supported && account === "grok" && models.some((m) => m.default);
-    // Code turns need a ready Grok on this Mac, and no kept systemic failure. Hello does not wait for the self-test: until it fails, this stays true.
-    const codeReady = ready && !c?.reason && codePlatform === "darwin" && grokBoxFail === null;
+    // Code turns need a ready Grok on this Mac, and no failure still in force. A failure that can change lasts 60 seconds; hello does not wait for the check, so until it fails this stays true.
+    startGrokBoxHello();
+    const codeReady = ready && !c?.reason && codePlatform === "darwin" && grokBoxFailNow() === null;
     const grok: Record<string, unknown> = {
       id: "grok", name: "Grok", installed, version: grokWanted ? (c?.version ?? null) : null, supported, account,
       ready, billing: "grok-subscription", models, efforts: [...GROK_EFFORTS],
@@ -17410,31 +17455,33 @@ export function createBridge(opts: BridgeOptions = {}) {
     }
     return { folder, tempDir, cacheDir: path.join(folder, ".npm-cache"), denyRead, denyWrite, denyLocalPorts: grokDenyPorts(), platform: codePlatform };
   }
-  /** The box's own check for this folder. Does not open a box. A systemic failure is kept. */
+  /** The box's own check for this folder. Does not open a box. A systemic failure is kept for 60 seconds, or for good when it cannot change. No code turn starts without a passed check. */
   async function grokCodeAdmit(scope: { path: string }): Promise<{ ok: true; input: BoxProfileInput } | { ok: false; reason: string }> {
     if (codePlatform !== "darwin") return { ok: false, reason: BOX_UNAVAILABLE };
-    if (grokBoxFail) return { ok: false, reason: grokBoxFail };
+    const kept = grokBoxFailNow();
+    if (kept) return { ok: false, reason: kept };
     if (grokBoxHello) await grokBoxHello;
-    if (grokBoxFail) return { ok: false, reason: grokBoxFail };
+    const keptAfter = grokBoxFailNow();
+    if (keptAfter) return { ok: false, reason: keptAfter };
     const folder = resolveThroughLinks(scope.path);
     const built = grokBoxInput(folder);
     if ("refused" in built) return { ok: false, reason: built.refused };
-    const run = opts.grokSelfTest ?? selfTest;
-    let result: SelfTestResult;
-    try { result = await run(built); } catch { result = { ok: false, reason: "The box could not finish its check." }; }
+    const result = await grokBoxCheckNow(built);
     if (!result.ok) {
-      if (grokBoxFailureIsSystemic(result.reason)) grokBoxFail = result.reason;
+      keepGrokBoxFail(result.reason);
       return { ok: false, reason: result.reason };
     }
     return { ok: true, input: built };
   }
-  /** Once a ready Grok has been seen. The sample is not the person's folder, and it is removed when the check ends. */
+  /** A ready Grok has been seen, or a kept failure has expired. The sample is not the person's folder, and it is removed when the check ends. */
   function startGrokBoxHello(): void {
-    if (grokBoxHelloStarted || codePlatform !== "darwin" || grokBoxFail || bridgeClosing) return;
+    if (codePlatform !== "darwin" || bridgeClosing || grokBoxHello) return;
+    if (grokBoxFailNow() || grokBoxHelloStarted) return;
     const c = grokCache;
     if (!c || !c.installed || !c.supported || c.account !== "grok" || c.reason || !c.models.some((m) => m.default)) return;
     if (!Number.isInteger(port) || port < 1 || port > 65535) return;
     grokBoxHelloStarted = true;
+    const run = opts.grokSelfTest ?? selfTest;
     grokBoxHello = (async () => {
       let sample = "";
       try {
@@ -17446,13 +17493,13 @@ export function createBridge(opts: BridgeOptions = {}) {
           folder, tempDir: path.join(folder, ".npm-cache", "tmp"), cacheDir: path.join(folder, ".npm-cache"),
           denyRead: deny ? [deny] : [], denyWrite: [], denyLocalPorts: [port], platform: codePlatform,
         };
-        const run = opts.grokSelfTest ?? selfTest;
         const result = await run(input);
-        if (!result.ok && grokBoxFailureIsSystemic(result.reason)) grokBoxFail = result.reason;
+        if (!result.ok && grokBoxFailureIsSystemic(result.reason)) keepGrokBoxFail(result.reason);
       } catch {
-        if (!grokBoxFail) grokBoxFail = "The box could not finish its check.";
+        if (!grokBoxFailNow()) keepGrokBoxFail("The box could not finish its check.");
       } finally {
         if (sample) { try { fs.rmSync(sample, { recursive: true, force: true }); } catch { /* already gone */ } }
+        grokBoxHello = null;
       }
     })();
   }
@@ -17462,23 +17509,23 @@ export function createBridge(opts: BridgeOptions = {}) {
     const parent = turn.parent;
     if (parent && !parent.codePids.includes(pid)) parent.codePids.push(pid);
   }
-  function noteBoxPids(turn: Turn): void {
-    const box = turn.grokBox;
+  function noteBoxPids(turn: Turn, box: CodeTurn | undefined): void {
     if (!box) return;
     for (const pid of box.pids()) noteCodePid(turn, pid);
   }
-  /** No new code call, then every process of the box. A second caller shares this promise. A chat turn has no box. */
+  /** Ends this run's box. A second caller of the same run shares its promise. The next run's box is a different object, so it is not closed here. A chat turn has no run. */
   function closeGrokBox(turn: Turn): Promise<void> {
-    if (turn.grokBoxClosing) return turn.grokBoxClosing;
-    turn.grokCodeClosed = true;
-    noteBoxPids(turn);
-    const box = turn.grokBox;
+    const run = turn.grokRun;
+    if (!run) return Promise.resolve();
+    if (run.closing) return run.closing;
+    run.closed = true;
+    const box = run.box;
+    noteBoxPids(turn, box);
     const job = (async () => {
-      if (!box) return;
       try { await box.endAll(); } catch { /* Grok is still stopped */ }
-      noteBoxPids(turn);
+      noteBoxPids(turn, box);
     })();
-    turn.grokBoxClosing = job;
+    run.closing = job;
     return job;
   }
   async function dispatchGrokCode(box: CodeTurn, name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
@@ -17492,9 +17539,10 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (name === "code_search") return box.search(args as { pattern: string });
     return { text: `Unknown tool ${name}`, isError: true };
   }
-  /** One code tool. Never throws. A wrong type is an error text and nothing runs. */
-  async function answerGrokCodeTool(turn: Turn, name: string, rawArgs: unknown): Promise<{ text: string; isError: boolean }> {
-    const ended = (): boolean => turn.closed || turn.cancelRequested || turn.grokCodeClosed === true || !turn.grokBox;
+  /** One code tool, on the run that was named when the call arrived. Never throws. A wrong type is an error text and nothing runs. A later run's box is never used. */
+  async function answerGrokCodeTool(turn: Turn, name: string, rawArgs: unknown, run: GrokBoxRun): Promise<{ text: string; isError: boolean }> {
+    const box = run.box;
+    const ended = (): boolean => turn.closed || turn.cancelRequested || run.closed || turn.grokRun !== run;
     try {
       if (turn.engine !== "grok" || !turn.code) return { text: `Unknown tool ${name}`, isError: true };
       if (ended()) return { text: GROK_CODE_ENDED, isError: true };
@@ -17516,11 +17564,10 @@ export function createBridge(opts: BridgeOptions = {}) {
           if (decision.behavior !== "allow") return { text: typeof decision.message === "string" ? decision.message : "The person declined.", isError: true };
           if (ended()) return { text: GROK_CODE_ENDED, isError: true };
         }
-        const box = turn.grokBox;
-        if (!box || ended()) return { text: GROK_CODE_ENDED, isError: true };
-        noteBoxPids(turn);
+        if (ended()) return { text: GROK_CODE_ENDED, isError: true };
+        noteBoxPids(turn, box);
         const result = await dispatchGrokCode(box, name, args);
-        noteBoxPids(turn);
+        noteBoxPids(turn, box);
         return { text: result.text, isError: result.isError };
       } finally {
         clearInterval(pulse);
@@ -17539,16 +17586,26 @@ export function createBridge(opts: BridgeOptions = {}) {
     if (!launch.ok) return { error: launch.reason, sessionId: mode.sessionId, model: "", bridgeRefused: true };
     const made = ensureGrokHome();
     if (!made.ok) return { error: GROK_HOME_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true };
+    // Stop, a closed page and the bridge's close end whichever box is open. After a Stop no later run opens one.
+    const stopped = (): boolean => turn.cancelRequested || turn.closed || bridgeClosing;
     if (turn.code) {
+      if (stopped()) return { error: GROK_CODE_ENDED, sessionId: mode.sessionId, model: "", bridgeRefused: true };
       const scope = turn.proj ?? workspace;
       if (!scope) return { error: workspace ? offAnswer() : NO_WORKSPACE, sessionId: mode.sessionId, model: "", bridgeRefused: true };
       const gate = await grokCodeAdmit(scope);
       if (!gate.ok) return { error: gate.reason, sessionId: mode.sessionId, model: "", bridgeRefused: true };
+      if (stopped()) return { error: GROK_CODE_ENDED, sessionId: mode.sessionId, model: "", bridgeRefused: true };
       const opened = await openCodeTurn({ ...gate.input, env });
       if (!opened.ok) {
-        if (grokBoxFailureIsSystemic(opened.reason)) grokBoxFail = opened.reason;
+        keepGrokBoxFail(opened.reason);
         return { error: opened.reason, sessionId: mode.sessionId, model: "", bridgeRefused: true };
       }
+      if (stopped()) {
+        try { await opened.turn.endAll(); } catch { /* nothing of it was started */ }
+        return { error: GROK_CODE_ENDED, sessionId: mode.sessionId, model: "", bridgeRefused: true };
+      }
+      const run: GrokBoxRun = { token: crypto.randomBytes(16).toString("hex"), box: opened.turn, closed: false };
+      turn.grokRun = run;
       turn.grokBox = opened.turn;
     }
     const text = turn.images.length > 0 && !prompt.trim() ? IMAGE_DEFAULT_PROMPT : prompt;
@@ -17570,7 +17627,7 @@ export function createBridge(opts: BridgeOptions = {}) {
         ...(turn.model ? { model: turn.model } : {}),
         ...(turn.effort ? { effort: turn.effort } : {}),
         ...(resume ? { resumeSessionId: resume } : {}),
-        gilb: { url: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}` },
+        gilb: { url: turn.grokRun ? `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}/${turn.grokRun.token}` : `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}` },
         anyModel: opts.grokAnyModel === true,
         clampEffort,
         limits: { idleMs: GROK_IDLE_MS, turnMaxMs: GROK_TURN_MAX_MS },
@@ -21021,8 +21078,8 @@ export function createBridge(opts: BridgeOptions = {}) {
   async function handle(req: IncomingMessage, res: ServerResponse) {
     if (!hostOk(req)) return json(res, 403, { error: "bad host" });
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
-    const mcp = /^\/mcp\/([0-9a-f]+)\/([0-9a-f]+)$/.exec(url.pathname);
-    if (mcp) return handleMcp(req, res, mcp[1]!, mcp[2]!);
+    const mcp = /^\/mcp\/([0-9a-f]+)\/([0-9a-f]+)(?:\/([0-9a-f]+))?$/.exec(url.pathname);
+    if (mcp) return handleMcp(req, res, mcp[1]!, mcp[2]!, mcp[3] ?? "");
 
     // The local control door (`--code`): the same user, on this computer, with the token file only they can read. Never a
     // browser: a request that carries an Origin is refused, and no CORS header is ever set on this path.

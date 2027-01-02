@@ -8659,10 +8659,11 @@ import __cb_path from "node:path";
 import __cb_string_decoder from "node:string_decoder";
 const { openCodeTurn, selfTest, describeCodeTools, BOX_UNAVAILABLE, realPath: boxRealPath } = (() => { /* inlined from src/codeBox.ts by build-bridge.mjs; do not edit */
 /**
- * The locked box a Grok code turn's commands run in. sandbox-exec enforces it. Nothing here is wired into the bridge.
+ * The locked box a Grok code turn's commands run in. sandbox-exec enforces it. The bridge imports this file.
  *
- * The one-file build inlines a module only when bridge.ts already imports it. This file stays out of that build until then.
+ * The one-file build inlines a module when bridge.ts imports it, and this file is in that build.
  * The file-tool helper is the string HELPER_JS. The built bridge.mjs has no sibling files to exec.
+ * The supervisor is the string SUPERVISOR_PL, run by /usr/bin/perl, for the same reason. A Mac without a compiler can still start it.
  *
  * The bridge passes these, from the functions named. This file does not import bridge.ts.
  * - folder, tempDir, cacheDir: the turn folder, its temp folder, and its .npm-cache (temp and cache inside the folder).
@@ -8677,9 +8678,9 @@ const { openCodeTurn, selfTest, describeCodeTools, BOX_UNAVAILABLE, realPath: bo
  * A hard link is the same inode under an allowed path, so the outside file's own deny does not cover it. file-link stops a new link.
  * A literal write deny on the inside path, placed last, stops a link that is already there.
  */
-const { spawn, spawnSync } = __cb_child_process;
-const { createHash, randomBytes } = __cb_crypto;
-const { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } = __cb_fs;
+const { spawn } = __cb_child_process;
+const { randomBytes } = __cb_crypto;
+const { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } = __cb_fs;
 const { createServer } = __cb_net;
 const { homedir, release, tmpdir } = __cb_os;
 const { StringDecoder } = __cb_string_decoder;
@@ -8945,7 +8946,7 @@ function buildBoxProfile(input) {
         "(allow file-read* file-write* (regex #\"^/dev/ttys[0-9]+\"))",
         "(allow file-read* file-write* (subpath \"/dev/fd\"))",
         "(allow file-read* file-write* (literal \"/dev/tty\"))",
-        // Mach lookups are denied by the default. These are the names node, npm, git, python3, curl and clang needed on this Mac, taken from Codex's seatbelt list and measured.
+        // Mach lookups are denied by the default. These are the names node, npm, git, python3 and curl needed on this Mac, taken from Codex's seatbelt list and measured.
         "(allow mach-lookup",
         "  (global-name \"com.apple.system.opendirectoryd.libinfo\")",
         "  (global-name \"com.apple.system.opendirectoryd.membership\")",
@@ -9181,61 +9182,9 @@ function killGroup(pid) {
         catch { /* already gone */ }
     }, 3000).unref();
 }
-const CLANG = "/usr/bin/clang";
-const SUPERVISOR_C = "/* Supervisor for one sandbox-exec. The command does not inherit fds 3 or 4.\n   fd 3 is the control pipe: EOF means end the box. fd 4 carries status lines.\n   The command's exit is written as soon as it is reaped. The supervisor then\n   stays while any other process of this sandbox is alive.\n   kill(-1) is used only after kill(bridge, 0) returned EPERM, or ESRCH after\n   that proof (the bridge is already dead and a process cannot leave its box).\n   Otherwise only this process group is ended. */\n#include <errno.h>\n#include <fcntl.h>\n#include <libproc.h>\n#include <sys/proc_info.h>\n#include <poll.h>\n#include <signal.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/wait.h>\n#include <unistd.h>\n\nstatic pid_t bridge_pid;\nstatic int sealed;\nstatic pid_t child_pid = -1;\nstatic int child_done;\nstatic int child_status;\nstatic int reported;\nstatic volatile sig_atomic_t got_chld;\n\nstatic void on_chld(int sig) {\n  (void)sig;\n  got_chld = 1;\n}\n\nstatic void emit(const char *json) {\n  size_t n = strlen(json);\n  while (n > 0) {\n    ssize_t w = write(4, json, n);\n    if (w < 0) {\n      if (errno == EINTR) continue;\n      return;\n    }\n    json += w;\n    n -= (size_t)w;\n  }\n}\n\nstatic const char *signame(int sig) {\n  switch (sig) {\n    case SIGHUP: return \"SIGHUP\";\n    case SIGINT: return \"SIGINT\";\n    case SIGQUIT: return \"SIGQUIT\";\n    case SIGKILL: return \"SIGKILL\";\n    case SIGPIPE: return \"SIGPIPE\";\n    case SIGALRM: return \"SIGALRM\";\n    case SIGTERM: return \"SIGTERM\";\n    case SIGURG: return \"SIGURG\";\n    case SIGSTOP: return \"SIGSTOP\";\n    case SIGCONT: return \"SIGCONT\";\n    case SIGUSR1: return \"SIGUSR1\";\n    case SIGUSR2: return \"SIGUSR2\";\n    default: return \"SIGTERM\";\n  }\n}\n\nstatic void reap(void) {\n  int st;\n  pid_t p;\n  while ((p = waitpid(-1, &st, WNOHANG)) > 0) {\n    if (p == child_pid && !child_done) {\n      child_done = 1;\n      child_status = st;\n    }\n  }\n}\n\nstatic void report_exit(void) {\n  char line[128];\n  if (reported || !child_done) return;\n  reported = 1;\n  if (WIFEXITED(child_status)) snprintf(line, sizeof line, \"{\\\"status\\\":%d,\\\"signal\\\":null}\\n\", WEXITSTATUS(child_status));\n  else if (WIFSIGNALED(child_status)) snprintf(line, sizeof line, \"{\\\"status\\\":null,\\\"signal\\\":\\\"%s\\\"}\\n\", signame(WTERMSIG(child_status)));\n  else snprintf(line, sizeof line, \"{\\\"status\\\":null,\\\"signal\\\":null}\\n\");\n  emit(line);\n}\n\n/* Number of pids, or -1. Caller frees *out. Fail closed: a missed list must not look empty. */\nstatic int list_pids(pid_t **out) {\n  int need;\n  int slots;\n  int n;\n  pid_t *buf;\n  need = proc_listallpids(NULL, 0);\n  slots = (need > 0 ? need : 0) + 512;\n  if (slots < 1024) slots = 1024;\n  buf = calloc((size_t)slots, sizeof(pid_t));\n  if (!buf) return -1;\n  n = proc_listallpids(buf, slots * (int)sizeof(pid_t));\n  if (n <= 0) {\n    free(buf);\n    return -1;\n  }\n  if (n > slots) n = slots;\n  *out = buf;\n  return n;\n}\n\n/* 1 when some other process of this sandbox is alive. */\nstatic int others_alive(void) {\n  pid_t *buf = NULL;\n  pid_t self;\n  int n;\n  int i;\n  reap();\n  n = list_pids(&buf);\n  if (n < 0) return 1;\n  self = getpid();\n  for (i = 0; i < n; i++) {\n    pid_t p = buf[i];\n    if (p <= 1 || p == self) continue;\n    /* kill(pid, 0) succeeds for a same-user zombie, including one outside this box.\n       getpgid fails for those. A live process of this sandbox still has a group. */\n    if (kill(p, 0) == 0 && getpgid(p) > 1) {\n      free(buf);\n      return 1;\n    }\n  }\n  free(buf);\n  return 0;\n}\n\nstatic int prove(void) {\n  struct proc_bsdinfo info;\n  int n;\n  if (kill(bridge_pid, 0) == 0) {\n    /* Success on a live bridge means this process is not sealed. A bridge that\n       has been SIGKILL'd stays in the table as a zombie: kill still returns 0,\n       and proc_pidinfo returns ESRCH. A sealed process cannot leave its box. */\n    if (!sealed) return 0;\n    n = proc_pidinfo(bridge_pid, PROC_PIDTBSDINFO, 0, &info, sizeof info);\n    if (n == (int)sizeof info) return 0;\n    return errno == ESRCH;\n  }\n  if (errno == EPERM) return 1;\n  if (errno == ESRCH && sealed) return 1;\n  return 0;\n}\n\nstatic int in_group(pid_t p, pid_t self, pid_t pg) {\n  if (p <= 1 || p == self) return 0;\n  if (kill(p, 0) != 0) return 0;\n  return getpgid(p) == pg;\n}\n\nstatic void kill_group_only(void) {\n  pid_t self = getpid();\n  pid_t pg = getpgrp();\n  int round;\n  signal(SIGTERM, SIG_IGN);\n  kill(-pg, SIGTERM);\n  for (round = 0; round < 60; round++) {\n    pid_t *buf = NULL;\n    int n;\n    int i;\n    int left = 0;\n    usleep(50000);\n    reap();\n    n = list_pids(&buf);\n    if (n < 0) break;\n    for (i = 0; i < n; i++) if (in_group(buf[i], self, pg)) left = 1;\n    free(buf);\n    if (!left) {\n      reap();\n      return;\n    }\n  }\n  {\n    pid_t *buf = NULL;\n    int n = list_pids(&buf);\n    int i;\n    if (n > 0) {\n      for (i = 0; i < n; i++) if (in_group(buf[i], self, pg)) kill(buf[i], SIGKILL);\n      free(buf);\n    }\n  }\n  reap();\n}\n\nstatic void end_box(void) {\n  int i;\n  report_exit();\n  if (!prove()) {\n    emit(\"{\\\"unsafe\\\":\\\"The box could not prove it is sealed, so it ended only its own process group.\\\"}\\n\");\n    kill_group_only();\n    _exit(0);\n  }\n  /* One TERM. A second TERM can kill a handler that has just forked. */\n  signal(SIGTERM, SIG_IGN);\n  kill(-1, SIGTERM);\n  for (i = 0; i < 60; i++) {\n    usleep(50000);\n    reap();\n    report_exit();\n    if (!others_alive()) _exit(0);\n  }\n  reap();\n  report_exit();\n  /* SIGKILL to -1 includes this process, so say what the command dies of first. */\n  if (!reported) {\n    emit(\"{\\\"status\\\":null,\\\"signal\\\":\\\"SIGKILL\\\"}\\n\");\n    reported = 1;\n  }\n  kill(-1, SIGKILL);\n  for (i = 0; i < 40; i++) {\n    if (!others_alive()) _exit(0);\n    usleep(50000);\n    kill(-1, SIGKILL);\n  }\n  _exit(0);\n}\n\nstatic int box_quiet(void) {\n  if (others_alive()) return 0;\n  /* A double fork can appear a moment after its parent has already been reaped. */\n  usleep(30000);\n  if (others_alive()) return 0;\n  return 1;\n}\n\nint main(int argc, char **argv) {\n  char line[64];\n  struct sigaction sa;\n  pid_t p;\n  if (argc < 3) _exit(127);\n  bridge_pid = (pid_t)atoi(argv[1]);\n  if (bridge_pid <= 1) _exit(127);\n  /* SIG_IGN survives exec, so the child puts the default back before it execs. */\n  signal(SIGPIPE, SIG_IGN);\n  fcntl(3, F_SETFD, FD_CLOEXEC);\n  fcntl(4, F_SETFD, FD_CLOEXEC);\n  if (kill(bridge_pid, 0) != 0 && errno == EPERM) sealed = 1;\n  snprintf(line, sizeof line, \"{\\\"supervisor\\\":%d}\\n\", getpid());\n  emit(line);\n  memset(&sa, 0, sizeof sa);\n  sa.sa_handler = on_chld;\n  sigaction(SIGCHLD, &sa, NULL);\n  p = fork();\n  if (p < 0) _exit(127);\n  if (p == 0) {\n    signal(SIGPIPE, SIG_DFL);\n    signal(SIGCHLD, SIG_DFL);\n    close(3);\n    close(4);\n    execvp(argv[2], argv + 2);\n    _exit(127);\n  }\n  child_pid = p;\n  for (;;) {\n    struct pollfd fd;\n    int rc;\n    reap();\n    if (child_done) report_exit();\n    if (child_done && box_quiet()) _exit(0);\n    fd.fd = 3;\n    fd.events = POLLIN;\n    rc = poll(&fd, 1, 50);\n    if (rc > 0) {\n      if (fd.revents & (POLLHUP | POLLERR | POLLNVAL)) end_box();\n      if (fd.revents & POLLIN) {\n        char tmp[64];\n        ssize_t n = read(3, tmp, sizeof tmp);\n        if (n == 0) end_box();\n        if (n < 0 && errno != EINTR && errno != EAGAIN) end_box();\n      }\n    }\n  }\n}\n";
-let supervisorBin = null;
-let supervisorReady = null;
-function compileSupervisor() {
-    if (!existsSync(CLANG))
-        return null;
-    let dir;
-    try {
-        dir = path.join(realpathSync(tmpdir()), "codebox-sup");
-        mkdirSync(dir, { recursive: true });
-    }
-    catch {
-        return null;
-    }
-    const hash = createHash("sha256").update(SUPERVISOR_C).digest("hex").slice(0, 16);
-    const bin = path.join(dir, `sup-${hash}`);
-    if (existsSync(bin)) {
-        supervisorBin = bin;
-        return bin;
-    }
-    const srcPath = path.join(dir, `sup-${hash}.c`);
-    const tmp = path.join(dir, `sup-${hash}.${process.pid}.tmp`);
-    try {
-        writeFileSync(srcPath, SUPERVISOR_C, { mode: 0o644 });
-        const ran = spawnSync(CLANG, ["-O2", "-o", tmp, srcPath], { encoding: "utf8", timeout: 60_000 });
-        if (ran.status !== 0)
-            return null;
-        try {
-            renameSync(tmp, bin);
-        }
-        catch {
-            if (!existsSync(bin))
-                return null;
-        }
-    }
-    catch {
-        return null;
-    }
-    supervisorBin = bin;
-    return bin;
-}
-function ensureSupervisor() {
-    if (supervisorBin && existsSync(supervisorBin))
-        return Promise.resolve(supervisorBin);
-    if (!supervisorReady) {
-        supervisorReady = Promise.resolve().then(() => {
-            const ready = compileSupervisor();
-            if (!ready)
-                supervisorReady = null;
-            return ready;
-        });
-    }
-    return supervisorReady;
-}
+const PERL = "/usr/bin/perl";
+const PERL_MISSING = "Perl is not on this Mac, so the box is unavailable.";
+const SUPERVISOR_PL = "# One sandbox supervisor. fds 3 and 4 stay with this process; the command does not inherit them.\n# fd 3 is the control pipe: EOF ends the box. fd 4 carries status lines.\n# The command's exit is written as soon as it is reaped. This process then stays\n# while any other process of this sandbox is alive.\n# kill(-1) runs only after kill(bridge, 0) returned EPERM, or ESRCH after that\n# proof. Otherwise only this process group is ended.\nuse strict;\n\nmy $SYS_PROC = 336;\nmy $SYS_GETPGID = 151;\nmy $SYS_FCNTL = 92;\nmy $EPERM = 1;\nmy $ESRCH = 3;\nmy $EINTR = 4;\nmy $EAGAIN = 35;\n\nmy $bridge = 0;\nmy $sealed = 0;\nmy $child = -1;\nmy $child_done = 0;\nmy $child_status = 0;\nmy $reported = 0;\nmy $ctl;\nmy $st;\n\nmy %SIGNAME = (\n  1 => \"SIGHUP\", 2 => \"SIGINT\", 3 => \"SIGQUIT\", 9 => \"SIGKILL\",\n  13 => \"SIGPIPE\", 14 => \"SIGALRM\", 15 => \"SIGTERM\", 16 => \"SIGURG\",\n  17 => \"SIGSTOP\", 19 => \"SIGCONT\", 30 => \"SIGUSR1\", 31 => \"SIGUSR2\",\n);\n\nsub emit {\n  my ($json) = @_;\n  my $off = 0;\n  my $len = length($json);\n  while ($off < $len) {\n    my $w = syswrite($st, $json, $len - $off, $off);\n    if (!defined $w) {\n      next if ($! + 0) == $EINTR;\n      return;\n    }\n    return if $w == 0;\n    $off += $w;\n  }\n}\n\nsub signame {\n  my ($sig) = @_;\n  return $SIGNAME{$sig} // \"SIGTERM\";\n}\n\nsub reap {\n  while (1) {\n    my $p = waitpid(-1, 1);\n    last if !defined $p || $p <= 0;\n    if ($p == $child && !$child_done) {\n      $child_done = 1;\n      $child_status = $?;\n    }\n  }\n}\n\nsub report_exit {\n  return if $reported || !$child_done;\n  $reported = 1;\n  my $stt = $child_status;\n  my $line;\n  if (($stt & 127) == 0) {\n    $line = \"{\\\"status\\\":\" . ($stt >> 8) . \",\\\"signal\\\":null}\\n\";\n  } elsif (($stt & 127) != 127) {\n    $line = \"{\\\"status\\\":null,\\\"signal\\\":\\\"\" . signame($stt & 127) . \"\\\"}\\n\";\n  } else {\n    $line = \"{\\\"status\\\":null,\\\"signal\\\":null}\\n\";\n  }\n  emit($line);\n}\n\nsub list_pids {\n  my $need = syscall($SYS_PROC, 1, 1, 0, 0, 0, 0);\n  my $bytes = (defined $need && $need > 0) ? $need + 4096 : 262144;\n  return undef if $bytes > 4000000;\n  my $buf = \"\\0\" x $bytes;\n  my $n = syscall($SYS_PROC, 1, 1, 0, 0, $buf, $bytes);\n  return undef if !defined $n || $n <= 0 || $n > $bytes || ($n % 4) != 0;\n  my $count = int($n / 4);\n  return [unpack(\"L$count\", substr($buf, 0, $n))];\n}\n\nsub pgid_of {\n  my ($p) = @_;\n  my $g = syscall($SYS_GETPGID, $p);\n  return undef if !defined $g || $g < 0;\n  return $g;\n}\n\nsub others_alive {\n  reap();\n  my $pids = list_pids();\n  return 1 if !$pids;\n  my $self = $$;\n  for my $p (@$pids) {\n    next if $p <= 1 || $p == $self;\n    # kill(pid, 0) succeeds for a same-user zombie, including one outside this box.\n    # getpgid fails for those. A live process of this sandbox still has a group.\n    next unless kill(0, $p);\n    my $g = pgid_of($p);\n    return 1 if defined $g && $g > 1;\n  }\n  return 0;\n}\n\nsub bridge_info {\n  my $buf = \"\\0\" x 136;\n  $! = 0;\n  return syscall($SYS_PROC, 2, $bridge, 3, 0, $buf, 136);\n}\n\nsub prove {\n  $! = 0;\n  if (kill(0, $bridge)) {\n    return 0 if !$sealed;\n    my $n = bridge_info();\n    return 0 if defined $n && $n > 0;\n    return ($! + 0) == $ESRCH;\n  }\n  my $err = $! + 0;\n  return 1 if $err == $EPERM;\n  return 1 if $err == $ESRCH && $sealed;\n  return 0;\n}\n\nsub in_group {\n  my ($p, $self, $pg) = @_;\n  return 0 if $p <= 1 || $p == $self;\n  return 0 unless kill(0, $p);\n  my $g = pgid_of($p);\n  return defined $g && $g == $pg;\n}\n\nsub kill_group_only {\n  my $self = $$;\n  my $pg = getpgrp();\n  $SIG{TERM} = \"IGNORE\";\n  kill \"TERM\", -$pg;\n  for my $round (1 .. 60) {\n    select(undef, undef, undef, 0.05);\n    reap();\n    my $pids = list_pids();\n    last if !$pids;\n    my $left = 0;\n    for my $p (@$pids) { $left = 1 if in_group($p, $self, $pg); }\n    if (!$left) {\n      reap();\n      return;\n    }\n  }\n  my $pids = list_pids();\n  if ($pids) {\n    for my $p (@$pids) { kill \"KILL\", $p if in_group($p, $self, $pg); }\n  }\n  reap();\n}\n\nsub end_box {\n  report_exit();\n  if (!prove()) {\n    emit(\"{\\\"unsafe\\\":\\\"The box could not prove it is sealed, so it ended only its own process group.\\\"}\\n\");\n    kill_group_only();\n    exit 0;\n  }\n  # One TERM. A second TERM can kill a handler that has just forked.\n  $SIG{TERM} = \"IGNORE\";\n  kill \"TERM\", -1;\n  for my $i (1 .. 60) {\n    select(undef, undef, undef, 0.05);\n    reap();\n    report_exit();\n    exit 0 if !others_alive();\n  }\n  reap();\n  report_exit();\n  # SIGKILL to -1 includes this process, so say what the command dies of first.\n  if (!$reported) {\n    emit(\"{\\\"status\\\":null,\\\"signal\\\":\\\"SIGKILL\\\"}\\n\");\n    $reported = 1;\n  }\n  kill \"KILL\", -1;\n  for my $i (1 .. 40) {\n    exit 0 if !others_alive();\n    select(undef, undef, undef, 0.05);\n    kill \"KILL\", -1;\n  }\n  exit 0;\n}\n\nsub box_quiet {\n  return 0 if others_alive();\n  # A double fork can appear a moment after its parent has already been reaped.\n  select(undef, undef, undef, 0.03);\n  return 0 if others_alive();\n  return 1;\n}\n\n# The first syscall that takes an argument can fail on this perl. A no-argument call settles it.\nsyscall(20);\n\nexit 127 if @ARGV < 2;\n$bridge = $ARGV[0];\nexit 127 if $bridge !~ /^[0-9]+$/ || $bridge <= 1;\nmy @cmd = @ARGV[1 .. $#ARGV];\n\n$SIG{PIPE} = \"IGNORE\";\nexit 127 unless open($ctl, \"<&=\", 3);\nexit 127 unless open($st, \">&=\", 4);\nbinmode($ctl);\nbinmode($st);\nsyscall($SYS_FCNTL, 3, 2, 1);\nsyscall($SYS_FCNTL, 4, 2, 1);\n\n$! = 0;\n$sealed = 1 if !kill(0, $bridge) && ($! + 0) == $EPERM;\nemit(\"{\\\"supervisor\\\":$$\\}\\n\");\n\nmy $pid = fork();\nexit 127 if !defined $pid;\nif ($pid == 0) {\n  $SIG{PIPE} = \"DEFAULT\";\n  $SIG{CHLD} = \"DEFAULT\";\n  close $ctl;\n  close $st;\n  exec { $cmd[0] } @cmd;\n  exit 127;\n}\n$child = $pid;\n\nmy $fd = fileno($ctl);\nwhile (1) {\n  reap();\n  report_exit() if $child_done;\n  exit 0 if $child_done && box_quiet();\n  my $rin = \"\";\n  vec($rin, $fd, 1) = 1;\n  my $n = select($rin, undef, undef, 0.01);\n  if (!defined $n) {\n    next if ($! + 0) == $EINTR;\n    next;\n  }\n  next if $n == 0;\n  my $buf = \"\";\n  my $got = sysread($ctl, $buf, 64);\n  if (!defined $got) {\n    next if ($! + 0) == $EINTR || ($! + 0) == $EAGAIN;\n    end_box();\n  }\n  end_box() if $got == 0;\n}\n";
 function procAlive(pid) {
     if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid)
         return false;
@@ -9579,6 +9528,8 @@ async function selfTest(input) {
         return { ok: false, reason: BOX_UNAVAILABLE };
     if (!existsSync(SANDBOX_EXEC))
         return { ok: false, reason: "sandbox-exec is not on this Mac, so Code with Grok cannot start." };
+    if (!existsSync(PERL))
+        return { ok: false, reason: PERL_MISSING };
     const clean = buildBoxProfile(input);
     if (!clean.ok)
         return clean;
@@ -9716,10 +9667,12 @@ function runFailed(job) {
     return job.timedOut || job.signal !== null || job.status !== 0;
 }
 /**
- * One code turn. Each command and each file helper is led by a supervisor inside its own sandbox.
+ * One code turn. Each command and each file helper is led by a Perl supervisor inside its own sandbox.
  * The supervisor reports the command's exit on a pipe, then stays while anything else of that box is alive.
  * alive() is true until every supervisor has ended. pids() is those supervisor pids.
  * Closing the supervisor's control pipe makes it end the box. When this process dies, that pipe closes too.
+ * If the command kills the supervisor, this process ends that process group from outside.
+ * A child that already called setsid is not in the group. It stays inside the sandbox.
  */
 class CodeTurn {
     realFolder;
@@ -9830,9 +9783,8 @@ class CodeTurn {
             return { ok: false, text: ENDED };
         if (!existsSync(SANDBOX_EXEC))
             return { ok: false, text: "sandbox-exec is not on this Mac, so Code with Grok cannot start." };
-        const bin = await ensureSupervisor();
-        if (!bin)
-            return { ok: false, text: "The box could not prepare its supervisor, so it did not start." };
+        if (!existsSync(PERL))
+            return { ok: false, text: PERL_MISSING };
         if (this.ended)
             return { ok: false, text: ENDED };
         let dir;
@@ -9843,8 +9795,10 @@ class CodeTurn {
             return { ok: false, text: "The box could not store its profile, so it did not start." };
         }
         const file = path.join(dir, "profile.sb");
+        const script = path.join(dir, "supervisor.pl");
         try {
             writeFileSync(file, this.profile, { mode: 0o600 });
+            writeFileSync(script, SUPERVISOR_PL, { mode: 0o644 });
         }
         catch {
             try {
@@ -9853,7 +9807,7 @@ class CodeTurn {
             catch { /* */ }
             return { ok: false, text: "The box could not store its profile, so it did not start." };
         }
-        const child = spawn(SANDBOX_EXEC, ["-f", file, bin, String(process.pid), ...argv], {
+        const child = spawn(SANDBOX_EXEC, ["-f", file, PERL, script, String(process.pid), ...argv], {
             cwd: this.realFolder,
             env: boxedEnv(this.env),
             detached: true,
@@ -10214,6 +10168,7 @@ const GROK_CODE_TOOLS = ["code_run", "code_output", "code_stop", "code_read", "c
 const SYSTEMIC_PREFIXES = [
     "Code with Grok is not available on this system yet.",
     "sandbox-exec is not",
+    "Perl is not",
     "The box could not",
     "The box did not",
     "The box was given",
@@ -27375,7 +27330,7 @@ export function createBridge(opts = {}) {
             ...(actionTurn(turn) && actionKindsNow(turn).length > 0 ? [{ name: REQUEST_ACTION_TOOL, description: requestActionDescription(actionKindsNow(turn)), inputSchema: requestActionSchema(actionKindsNow(turn)) }, { name: ACTION_STATUS_TOOL, description: "The state and, at the end, the result of an action you asked for.", inputSchema: actionStatusSchema }] : []),
         ];
     }
-    function mcpReply(turn, msg, asHelper = false, space = "p") {
+    function mcpReply(turn, msg, asHelper = false, space = "p", runToken = "") {
         const { id, method, params } = msg;
         const ok = (result) => ({ jsonrpc: "2.0", id, result });
         const bad = (code, message) => ({ jsonrpc: "2.0", id, error: { code, message } });
@@ -27444,7 +27399,11 @@ export function createBridge(opts = {}) {
             if (grokCodeName) {
                 if (turn.engine !== "grok" || !turn.code)
                     return Promise.resolve(bad(-32602, `Unknown tool ${name}`));
-                return answerGrokCodeTool(turn, name, params?.arguments).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }), () => ok({ content: [{ type: "text", text: "The code tool could not answer." }], isError: true }));
+                const run = turn.grokRun;
+                // A call from an earlier run still has that run's token. It is answered here and never handed the box that is open now.
+                if (!run || !same(runToken, run.token))
+                    return Promise.resolve(ok({ content: [{ type: "text", text: GROK_CODE_ENDED }], isError: true }));
+                return answerGrokCodeTool(turn, name, params?.arguments, run).then((r) => ok({ content: [{ type: "text", text: r.text }], isError: r.isError }), () => ok({ content: [{ type: "text", text: "The code tool could not answer." }], isError: true }));
             }
             if (!turn.tools.some((t) => t.name === name))
                 return Promise.resolve(bad(-32602, `Unknown tool ${name}`));
@@ -28430,7 +28389,7 @@ export function createBridge(opts = {}) {
             sum -= L.texts.splice(1, 1)[0].length;
     }
     const hashOf = (t) => crypto.createHash("sha256").update(t).digest("hex");
-    async function handleMcp(req, res, turnId, token) {
+    async function handleMcp(req, res, turnId, token, runToken = "") {
         // Only the local claude process uses this; a browser must never reach it.
         if (req.headers.origin !== undefined)
             return json(res, 403, { error: "no browsers here" });
@@ -28484,7 +28443,7 @@ export function createBridge(opts = {}) {
                 cancelByRpcId(turn, space, only.id);
             });
             try {
-                write(await mcpReply(turn, only, asHelper, space));
+                write(await mcpReply(turn, only, asHelper, space, runToken));
                 replied = true;
             }
             finally {
@@ -28504,7 +28463,7 @@ export function createBridge(opts = {}) {
                 }
                 continue;
             }
-            replies.push(await mcpReply(turn, m, asHelper, space));
+            replies.push(await mcpReply(turn, m, asHelper, space, runToken));
         }
         if (replies.length === 0) {
             res.writeHead(202);
@@ -29427,11 +29386,50 @@ export function createBridge(opts = {}) {
     const grokWanted = typeof opts.grokBin === "string" && opts.grokBin.length > 0;
     const grokLive = new Set();
     const grokTurnByChild = new WeakMap();
-    /** A systemic box failure. Hello keeps saying code turns are off until this bridge process ends. */
+    /** How long a systemic failure that can change is kept. A reason that cannot change stays for this process. */
+    const GROK_BOX_FAIL_MS = 60_000;
+    /** A systemic box failure and when it was seen. Read through {@link grokBoxFailNow}. */
     let grokBoxFail = null;
-    /** The one hello self-test. Close waits for it so a sandbox child is not left behind. */
+    /** The hello self-test now running. Close waits for it so a sandbox child is not left behind. */
     let grokBoxHello = null;
+    /** Set once a hello check has been started. Cleared when a failure that can change expires, so the next hello runs the check again. */
     let grokBoxHelloStarted = false;
+    /** The code-turn check now running. Two turns that start together share this one promise. */
+    let grokBoxCheck = null;
+    /** Not a Mac, or sandbox-exec or perl is missing. Nothing later on this computer changes that. */
+    function grokBoxFailPermanent(reason) {
+        return reason === BOX_UNAVAILABLE || reason.startsWith("sandbox-exec is not") || reason.startsWith("Perl is not");
+    }
+    /** The failure still in force, or null once a failure that can change is 60 seconds old. */
+    function grokBoxFailNow() {
+        const kept = grokBoxFail;
+        if (!kept)
+            return null;
+        if (!grokBoxFailPermanent(kept.reason) && now() - kept.at >= GROK_BOX_FAIL_MS) {
+            grokBoxFail = null;
+            grokBoxHelloStarted = false;
+            return null;
+        }
+        return kept.reason;
+    }
+    function keepGrokBoxFail(reason) {
+        if (!grokBoxFailureIsSystemic(reason))
+            return;
+        grokBoxFail = { reason, at: now() };
+    }
+    /** One running check. A second caller that arrives while it runs gets the same promise and does not start another. */
+    function grokBoxCheckNow(input) {
+        if (grokBoxCheck)
+            return grokBoxCheck;
+        const run = opts.grokSelfTest ?? selfTest;
+        const job = Promise.resolve()
+            .then(() => run(input))
+            .then((r) => r, () => ({ ok: false, reason: "The box could not finish its check." }));
+        grokBoxCheck = job;
+        void job.finally(() => { if (grokBoxCheck === job)
+            grokBoxCheck = null; });
+        return job;
+    }
     const grokHomeDir = path.join(opts.stateDir ? path.resolve(opts.stateDir) : workDir, "grok-home");
     let grokHomeReady = null;
     const ensureGrokHome = () => {
@@ -29625,8 +29623,9 @@ export function createBridge(opts = {}) {
         const account = grokWanted ? (c?.account ?? "unknown") : "unknown";
         const models = grokWanted ? (c?.models ?? []) : [];
         const ready = installed && supported && account === "grok" && models.some((m) => m.default);
-        // Code turns need a ready Grok on this Mac, and no kept systemic failure. Hello does not wait for the self-test: until it fails, this stays true.
-        const codeReady = ready && !c?.reason && codePlatform === "darwin" && grokBoxFail === null;
+        // Code turns need a ready Grok on this Mac, and no failure still in force. A failure that can change lasts 60 seconds; hello does not wait for the check, so until it fails this stays true.
+        startGrokBoxHello();
+        const codeReady = ready && !c?.reason && codePlatform === "darwin" && grokBoxFailNow() === null;
         const grok = {
             id: "grok", name: "Grok", installed, version: grokWanted ? (c?.version ?? null) : null, supported, account,
             ready, billing: "grok-subscription", models, efforts: [...GROK_EFFORTS],
@@ -29811,38 +29810,34 @@ export function createBridge(opts = {}) {
         }
         return { folder, tempDir, cacheDir: path.join(folder, ".npm-cache"), denyRead, denyWrite, denyLocalPorts: grokDenyPorts(), platform: codePlatform };
     }
-    /** The box's own check for this folder. Does not open a box. A systemic failure is kept. */
+    /** The box's own check for this folder. Does not open a box. A systemic failure is kept for 60 seconds, or for good when it cannot change. No code turn starts without a passed check. */
     async function grokCodeAdmit(scope) {
         if (codePlatform !== "darwin")
             return { ok: false, reason: BOX_UNAVAILABLE };
-        if (grokBoxFail)
-            return { ok: false, reason: grokBoxFail };
+        const kept = grokBoxFailNow();
+        if (kept)
+            return { ok: false, reason: kept };
         if (grokBoxHello)
             await grokBoxHello;
-        if (grokBoxFail)
-            return { ok: false, reason: grokBoxFail };
+        const keptAfter = grokBoxFailNow();
+        if (keptAfter)
+            return { ok: false, reason: keptAfter };
         const folder = resolveThroughLinks(scope.path);
         const built = grokBoxInput(folder);
         if ("refused" in built)
             return { ok: false, reason: built.refused };
-        const run = opts.grokSelfTest ?? selfTest;
-        let result;
-        try {
-            result = await run(built);
-        }
-        catch {
-            result = { ok: false, reason: "The box could not finish its check." };
-        }
+        const result = await grokBoxCheckNow(built);
         if (!result.ok) {
-            if (grokBoxFailureIsSystemic(result.reason))
-                grokBoxFail = result.reason;
+            keepGrokBoxFail(result.reason);
             return { ok: false, reason: result.reason };
         }
         return { ok: true, input: built };
     }
-    /** Once a ready Grok has been seen. The sample is not the person's folder, and it is removed when the check ends. */
+    /** A ready Grok has been seen, or a kept failure has expired. The sample is not the person's folder, and it is removed when the check ends. */
     function startGrokBoxHello() {
-        if (grokBoxHelloStarted || codePlatform !== "darwin" || grokBoxFail || bridgeClosing)
+        if (codePlatform !== "darwin" || bridgeClosing || grokBoxHello)
+            return;
+        if (grokBoxFailNow() || grokBoxHelloStarted)
             return;
         const c = grokCache;
         if (!c || !c.installed || !c.supported || c.account !== "grok" || c.reason || !c.models.some((m) => m.default))
@@ -29850,6 +29845,7 @@ export function createBridge(opts = {}) {
         if (!Number.isInteger(port) || port < 1 || port > 65535)
             return;
         grokBoxHelloStarted = true;
+        const run = opts.grokSelfTest ?? selfTest;
         grokBoxHello = (async () => {
             let sample = "";
             try {
@@ -29861,14 +29857,13 @@ export function createBridge(opts = {}) {
                     folder, tempDir: path.join(folder, ".npm-cache", "tmp"), cacheDir: path.join(folder, ".npm-cache"),
                     denyRead: deny ? [deny] : [], denyWrite: [], denyLocalPorts: [port], platform: codePlatform,
                 };
-                const run = opts.grokSelfTest ?? selfTest;
                 const result = await run(input);
                 if (!result.ok && grokBoxFailureIsSystemic(result.reason))
-                    grokBoxFail = result.reason;
+                    keepGrokBoxFail(result.reason);
             }
             catch {
-                if (!grokBoxFail)
-                    grokBoxFail = "The box could not finish its check.";
+                if (!grokBoxFailNow())
+                    keepGrokBoxFail("The box could not finish its check.");
             }
             finally {
                 if (sample) {
@@ -29877,6 +29872,7 @@ export function createBridge(opts = {}) {
                     }
                     catch { /* already gone */ }
                 }
+                grokBoxHello = null;
             }
         })();
     }
@@ -29889,30 +29885,30 @@ export function createBridge(opts = {}) {
         if (parent && !parent.codePids.includes(pid))
             parent.codePids.push(pid);
     }
-    function noteBoxPids(turn) {
-        const box = turn.grokBox;
+    function noteBoxPids(turn, box) {
         if (!box)
             return;
         for (const pid of box.pids())
             noteCodePid(turn, pid);
     }
-    /** No new code call, then every process of the box. A second caller shares this promise. A chat turn has no box. */
+    /** Ends this run's box. A second caller of the same run shares its promise. The next run's box is a different object, so it is not closed here. A chat turn has no run. */
     function closeGrokBox(turn) {
-        if (turn.grokBoxClosing)
-            return turn.grokBoxClosing;
-        turn.grokCodeClosed = true;
-        noteBoxPids(turn);
-        const box = turn.grokBox;
+        const run = turn.grokRun;
+        if (!run)
+            return Promise.resolve();
+        if (run.closing)
+            return run.closing;
+        run.closed = true;
+        const box = run.box;
+        noteBoxPids(turn, box);
         const job = (async () => {
-            if (!box)
-                return;
             try {
                 await box.endAll();
             }
             catch { /* Grok is still stopped */ }
-            noteBoxPids(turn);
+            noteBoxPids(turn, box);
         })();
-        turn.grokBoxClosing = job;
+        run.closing = job;
         return job;
     }
     async function dispatchGrokCode(box, name, args) {
@@ -29934,9 +29930,10 @@ export function createBridge(opts = {}) {
             return box.search(args);
         return { text: `Unknown tool ${name}`, isError: true };
     }
-    /** One code tool. Never throws. A wrong type is an error text and nothing runs. */
-    async function answerGrokCodeTool(turn, name, rawArgs) {
-        const ended = () => turn.closed || turn.cancelRequested || turn.grokCodeClosed === true || !turn.grokBox;
+    /** One code tool, on the run that was named when the call arrived. Never throws. A wrong type is an error text and nothing runs. A later run's box is never used. */
+    async function answerGrokCodeTool(turn, name, rawArgs, run) {
+        const box = run.box;
+        const ended = () => turn.closed || turn.cancelRequested || run.closed || turn.grokRun !== run;
         try {
             if (turn.engine !== "grok" || !turn.code)
                 return { text: `Unknown tool ${name}`, isError: true };
@@ -29966,12 +29963,11 @@ export function createBridge(opts = {}) {
                     if (ended())
                         return { text: GROK_CODE_ENDED, isError: true };
                 }
-                const box = turn.grokBox;
-                if (!box || ended())
+                if (ended())
                     return { text: GROK_CODE_ENDED, isError: true };
-                noteBoxPids(turn);
+                noteBoxPids(turn, box);
                 const result = await dispatchGrokCode(box, name, args);
-                noteBoxPids(turn);
+                noteBoxPids(turn, box);
                 return { text: result.text, isError: result.isError };
             }
             finally {
@@ -29993,19 +29989,33 @@ export function createBridge(opts = {}) {
         const made = ensureGrokHome();
         if (!made.ok)
             return { error: GROK_HOME_MSG, sessionId: mode.sessionId, model: "", bridgeRefused: true };
+        // Stop, a closed page and the bridge's close end whichever box is open. After a Stop no later run opens one.
+        const stopped = () => turn.cancelRequested || turn.closed || bridgeClosing;
         if (turn.code) {
+            if (stopped())
+                return { error: GROK_CODE_ENDED, sessionId: mode.sessionId, model: "", bridgeRefused: true };
             const scope = turn.proj ?? workspace;
             if (!scope)
                 return { error: workspace ? offAnswer() : NO_WORKSPACE, sessionId: mode.sessionId, model: "", bridgeRefused: true };
             const gate = await grokCodeAdmit(scope);
             if (!gate.ok)
                 return { error: gate.reason, sessionId: mode.sessionId, model: "", bridgeRefused: true };
+            if (stopped())
+                return { error: GROK_CODE_ENDED, sessionId: mode.sessionId, model: "", bridgeRefused: true };
             const opened = await openCodeTurn({ ...gate.input, env });
             if (!opened.ok) {
-                if (grokBoxFailureIsSystemic(opened.reason))
-                    grokBoxFail = opened.reason;
+                keepGrokBoxFail(opened.reason);
                 return { error: opened.reason, sessionId: mode.sessionId, model: "", bridgeRefused: true };
             }
+            if (stopped()) {
+                try {
+                    await opened.turn.endAll();
+                }
+                catch { /* nothing of it was started */ }
+                return { error: GROK_CODE_ENDED, sessionId: mode.sessionId, model: "", bridgeRefused: true };
+            }
+            const run = { token: crypto.randomBytes(16).toString("hex"), box: opened.turn, closed: false };
+            turn.grokRun = run;
             turn.grokBox = opened.turn;
         }
         const text = turn.images.length > 0 && !prompt.trim() ? IMAGE_DEFAULT_PROMPT : prompt;
@@ -30027,7 +30037,7 @@ export function createBridge(opts = {}) {
                 ...(turn.model ? { model: turn.model } : {}),
                 ...(turn.effort ? { effort: turn.effort } : {}),
                 ...(resume ? { resumeSessionId: resume } : {}),
-                gilb: { url: `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}` },
+                gilb: { url: turn.grokRun ? `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}/${turn.grokRun.token}` : `http://127.0.0.1:${port}/mcp/${turn.id}/${turn.mcpToken}` },
                 anyModel: opts.grokAnyModel === true,
                 clampEffort,
                 limits: { idleMs: GROK_IDLE_MS, turnMaxMs: GROK_TURN_MAX_MS },
@@ -34246,9 +34256,9 @@ export function createBridge(opts = {}) {
         if (!hostOk(req))
             return json(res, 403, { error: "bad host" });
         const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
-        const mcp = /^\/mcp\/([0-9a-f]+)\/([0-9a-f]+)$/.exec(url.pathname);
+        const mcp = /^\/mcp\/([0-9a-f]+)\/([0-9a-f]+)(?:\/([0-9a-f]+))?$/.exec(url.pathname);
         if (mcp)
-            return handleMcp(req, res, mcp[1], mcp[2]);
+            return handleMcp(req, res, mcp[1], mcp[2], mcp[3] ?? "");
         // The local control door (`--code`): the same user, on this computer, with the token file only they can read. Never a
         // browser: a request that carries an Origin is refused, and no CORS header is ever set on this path.
         if (url.pathname === "/control/code" || url.pathname === "/control/unpair-all") {

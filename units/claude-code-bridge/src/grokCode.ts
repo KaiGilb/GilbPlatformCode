@@ -11,6 +11,7 @@ export const GROK_CODE_TOOLS = ["code_run", "code_output", "code_stop", "code_re
 const SYSTEMIC_PREFIXES = [
   "Code with Grok is not available on this system yet.",
   "sandbox-exec is not",
+  "Perl is not",
   "The box could not",
   "The box did not",
   "The box was given",

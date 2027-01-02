@@ -1,7 +1,7 @@
 /**
- * The locked box a Grok code turn's commands run in. sandbox-exec enforces it. Nothing here is wired into the bridge.
+ * The locked box a Grok code turn's commands run in. sandbox-exec enforces it. The bridge imports this file.
  *
- * The one-file build inlines a module only when bridge.ts already imports it. This file stays out of that build until then.
+ * The one-file build inlines a module when bridge.ts imports it, and this file is in that build.
  * The file-tool helper is the string HELPER_JS. The built bridge.mjs has no sibling files to exec.
  * The supervisor is the string SUPERVISOR_PL, run by /usr/bin/perl, for the same reason. A Mac without a compiler can still start it.
  *
